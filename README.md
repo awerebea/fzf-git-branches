@@ -14,6 +14,8 @@ changes the directory of your shell.
   worktree, carrying uncommitted changes over.
 - Optionally land in the same subdirectory of the worktree you switch to.
 - Integrated with `fzf`, with a `git log` graph preview.
+- Re-sort the picker by date, branch name or author, or reverse it, without
+  leaving it.
 - Confirmation dialogs answered with a single key.
 - Colored output, columns that adapt to the terminal width.
 - Shell integration for bash, zsh, sh (dash, ksh), fish, nushell and
@@ -201,6 +203,8 @@ In the picker (change the action keys with the `FGB_BINDKEY_*` settings):
 | `ctrl-v`       | `FGB_BINDKEY_VERBOSE`            | Ask for the new worktree's path even with `--confirm`               |
 | `alt-n`        | `FGB_BINDKEY_NEW_BRANCH`         | Fork the branch; in `worktree` commands also add a worktree for it  |
 | `alt-N`        | `FGB_BINDKEY_NEW_BRANCH_VERBOSE` | Fork and add a worktree, always asking for its path                 |
+| `alt-s`        | `FGB_BINDKEY_SORT`               | Sort by the next column: date, branch name, author (see below)      |
+| `alt-r`        | `FGB_BINDKEY_REVERSE`            | Reverse the sort order                                              |
 
 Extended delete: deleting a worktree offers to delete its branch (as plain
 delete does), deleting a local branch also offers its upstream remote branch,
@@ -208,6 +212,32 @@ and deleting a remote branch also offers the local branch tracking it.
 
 `enter`, `ctrl-y` and `ctrl-t` come from the default fzf options and change
 with `FGB_FZF_OPTS`.
+
+### Sorting in the picker
+
+The picker starts in the order of `-s/--sort` (`FGB_SORT_ORDER`). `alt-s`
+sorts by the next column, each in its natural order: date (newest first),
+branch name (A-Z), author (A-Z), then date again. `alt-r` reverses the
+current order, and the reversal stays when `alt-s` moves on. The query is
+kept; the selection is not.
+
+The header says what the order is, and the sorted column's title is marked
+with `▼` (descending) or `▲` (ascending), or `v` and `^` when the terminal
+cannot show them:
+
+```text
+Manage Git Branches (by branch name): ctrl-d:del, ...
+View: alt-s:sort, alt-r:reverse
+Branch ▲                         Author      Date
+```
+
+The date and author columns sort by the field their format shows: with
+`-d authordate:short` the date sorts by `authordate`, with
+`-u '%(authoremail) %(authorname)'` the author sorts by `authoremail`. A
+configured order that is not one of these columns (`-authordate,refname`
+with the default formats) is shown as it is, with no column marked; `alt-r`
+reverses it, and `alt-s` goes on with the date. Detached worktrees stay at
+the top whatever the order.
 
 ### Keeping the subdirectory
 
@@ -282,6 +312,8 @@ keys are reported as warnings.
 | `FGB_BINDKEY_VERBOSE`            |        | `ctrl-v`                 |
 | `FGB_BINDKEY_NEW_BRANCH`         |        | `alt-n`                  |
 | `FGB_BINDKEY_NEW_BRANCH_VERBOSE` |        | `alt-N`                  |
+| `FGB_BINDKEY_SORT`               |        | `alt-s`                  |
+| `FGB_BINDKEY_REVERSE`            |        | `alt-r`                  |
 | `FGB_FZF_OPTS`                   |        | see below                |
 | `FGB_COLOR`                      | `-C`   | `auto`                   |
 | `FGB_KEEP_SUBDIR`                | `-k`   | `false`                  |

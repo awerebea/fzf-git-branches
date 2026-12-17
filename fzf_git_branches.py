@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import locale
 import logging
 import os
 import re
@@ -88,7 +89,11 @@ PICKER_KEYS = {
     "verbose": ("FGB_BINDKEY_VERBOSE", "ctrl-v"),
     "fork": ("FGB_BINDKEY_NEW_BRANCH", "alt-n"),
     "fork-verbose": ("FGB_BINDKEY_NEW_BRANCH_VERBOSE", "alt-N"),
+    "sort": ("FGB_BINDKEY_SORT", "alt-s"),
+    "reverse": ("FGB_BINDKEY_REVERSE", "alt-r"),
 }
+# Actions that change the order of the picker's rows; the others act on rows
+VIEW_ACTIONS = ("sort", "reverse")
 CONFIG_KEYS = {
     ENV_SORT_ORDER,
     ENV_DATE_FORMAT,
@@ -166,6 +171,15 @@ BRACKETS = {"local": ("[", "]"), "remote": ("(", ")"), "detached": ("{", "}")}
 COLUMN_BRANCH = "Branch"
 COLUMN_AUTHOR = "Author"
 COLUMN_DATE = "Date"
+# Columns the sort key cycles through, each in its natural order: newest
+# first for the date, A-Z for the others
+SORT_COLUMNS = ("date", "branch", "author")
+SORT_TITLES = {"date": COLUMN_DATE, "branch": COLUMN_BRANCH, "author": COLUMN_AUTHOR}
+SORT_LABELS = {"date": "date", "branch": "branch name", "author": "author"}
+# The sorted column's mark: descending, ascending; ASCII where the terminal
+# cannot show the triangles (see unicode_ok)
+SORT_MARKS = ("\u25bc", "\u25b2")  # down and up triangles
+SORT_MARKS_ASCII = ("v", "^")
 # Author names longer than this that contain "/" are shortened to ".../rest"
 AUTHOR_TRIM_WIDTH = 25
 # Spaces between columns, at most
@@ -270,6 +284,8 @@ Configuration:
   FGB_BINDKEY_VERBOSE              force path prompt key (ctrl-v)
   FGB_BINDKEY_NEW_BRANCH           fork branch key (alt-n)
   FGB_BINDKEY_NEW_BRANCH_VERBOSE   fork with custom path (alt-N)
+  FGB_BINDKEY_SORT                 next sort column key (alt-s)
+  FGB_BINDKEY_REVERSE              reverse order key (alt-r)
   FGB_FZF_OPTS                     fzf display options (replace the defaults)
   FGB_COLOR                        auto, always or never (auto)
   FGB_KEEP_SUBDIR                  keep the subdirectory, true or false (false)
@@ -300,6 +316,8 @@ PICKER_KEY_HELP = {
     "verbose": "ask for the worktree path even with --confirm",
     "fork": "fork the branch under the cursor (and add a worktree for it)",
     "fork-verbose": "fork and always ask for the worktree path",
+    "sort": "sort by the next column: date, branch name, author",
+    "reverse": "reverse the sort order",
 }
 INIT_EPILOG = f"""\
 Add the line for your shell to its startup file:
@@ -322,7 +340,7 @@ worktree it jumps to (bash, zsh and fish also get completion)."""
 def picker_epilog(actions: Sequence[str]) -> str:
     keys = "\n".join(
         f"  {PICKER_KEYS[action][1]:<14} {PICKER_KEY_HELP[action]}"
-        for action in actions
+        for action in (*actions, *VIEW_ACTIONS)
     )
     return PICKER_EPILOG.format(keys=keys)
 
@@ -468,6 +486,7 @@ def option_parents() -> dict[str, argparse.ArgumentParser]:
     return parents
 
 
+ROW_ACTIONS = tuple(action for action in PICKER_KEYS if action not in VIEW_ACTIONS)
 PICKER_TITLES = {
     "worktree manage": "Manage Git Worktrees",
     "worktree add": "Add a Git Worktree",
@@ -476,8 +495,8 @@ PICKER_TITLES = {
 PICKER_ACTIONS = {
     "branch manage": ("del", "extended-del", "info", "fork"),
     "worktree manage": ("del", "extended-del", "info"),
-    "worktree add": tuple(PICKER_KEYS),
-    "worktree total": tuple(PICKER_KEYS),
+    "worktree add": ROW_ACTIONS,
+    "worktree total": ROW_ACTIONS,
 }
 # Command path -> (summary, option groups); the order is the help's order
 COMMAND_TABLE = {
@@ -843,6 +862,19 @@ def colors_on() -> bool:
     if COLOR.mode == "auto":
         return not os.environ.get("NO_COLOR")
     return COLOR.mode == "always"
+
+
+def unicode_ok(stream: TextIO) -> bool:
+    """Whether `stream` can show SORT_MARKS: both its encoding and the
+    locale's character set, which tells what the terminal is set up for
+    (Python's UTF-8 mode makes the stream UTF-8 even in the C locale)."""
+    encodings = (getattr(stream, "encoding", None), locale.nl_langinfo(locale.CODESET))
+    try:
+        for encoding in encodings:
+            "".join(SORT_MARKS).encode(encoding or "ascii")
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
 
 
 def paint(text: str, color: str) -> str:
@@ -1217,6 +1249,30 @@ def wrap_format(fmt: str) -> str:
     return f"%({fmt})"
 
 
+def format_field(fmt: str) -> str:
+    """The first field of a git format, without its options: committerdate
+    for committerdate:relative or %(committerdate:relative)."""
+    match = re.search(r"%\(([a-zA-Z0-9_-]+)", wrap_format(fmt))
+    return match.group(1) if match else ""
+
+
+def titled(title: str, note: str) -> str:
+    """A picker title with a note in parentheses, joining those it has."""
+    if title.endswith(")"):
+        return f"{title[:-1]}, {note})"
+    return f"{title} ({note})"
+
+
+def sort_keys(text: str) -> list[str]:
+    """git for-each-ref --sort keys of a comma-separated list."""
+    return [key for key in text.split(",") if key]
+
+
+def flip(keys: Sequence[str]) -> list[str]:
+    """The keys in the opposite order: a - prefix added or removed."""
+    return [key[1:] if key.startswith("-") else f"-{key}" for key in keys]
+
+
 @dataclasses.dataclass
 class Row:
     ref: str
@@ -1281,6 +1337,59 @@ class Fgb:
         self.fzf_ver: tuple[int, ...] = ()
         self.last_add_error = ""
         self.query = ""
+        # The picker's order: a SORT_COLUMNS column ("" for the configured
+        # keys) and whether it is reversed; the sort and reverse keys change it
+        self.sort_column = ""
+        self.sort_reverse = False
+        configured = sort_keys(settings.sort_order)
+        for column in SORT_COLUMNS:
+            if configured in (self.column_keys(column), flip(self.column_keys(column))):
+                self.sort_column = column
+                self.sort_reverse = configured != self.column_keys(column)
+                break
+
+    # -- sort order --------------------------------------------------------
+
+    def column_keys(self, column: str) -> list[str]:
+        """The --sort keys of a SORT_COLUMNS column in its natural order."""
+        if column == "date":
+            return [f"-{format_field(self.date_format) or 'committerdate'}"]
+        if column == "author":
+            return [format_field(self.author_format) or "committername"]
+        return ["refname"]
+
+    def order(self) -> list[str]:
+        """The --sort keys in effect."""
+        if self.sort_column:
+            keys = self.column_keys(self.sort_column)
+        else:
+            keys = sort_keys(self.settings.sort_order)
+        return flip(keys) if self.sort_reverse else keys
+
+    def change_order(self, action: str) -> None:
+        """Apply the sort or reverse picker key."""
+        if action == "reverse":
+            self.sort_reverse = not self.sort_reverse
+        else:
+            # From the configured order, the first column comes next
+            index = SORT_COLUMNS.index(self.sort_column) + 1 if self.sort_column else 0
+            self.sort_column = SORT_COLUMNS[index % len(SORT_COLUMNS)]
+        LOG.info(f"Sorting {self.describe_order()}: --sort={','.join(self.order())}")
+
+    def describe_order(self) -> str:
+        if self.sort_column:
+            text = f"by {SORT_LABELS[self.sort_column]}"
+        else:
+            text = f"by {self.settings.sort_order}"
+        return text + (", reversed" if self.sort_reverse else "")
+
+    def column_title(self, title: str) -> str:
+        """A column's title, with SORT_MARKS when the rows are sorted by it."""
+        if not self.sort_column or SORT_TITLES[self.sort_column] != title:
+            return title
+        descending = (self.sort_column == "date") != self.sort_reverse
+        down, up = SORT_MARKS if unicode_ok(sys.stderr) else SORT_MARKS_ASCII
+        return f"{title} {down if descending else up}"
 
     # -- directory changes -------------------------------------------------
 
@@ -1332,9 +1441,7 @@ class Fgb:
         }[branch_type]
         fmt = f"%(refname){US}{self.author_format}{US}{self.date_format}"
         command = ["for-each-ref", f"--format={fmt}"]
-        command += [
-            f"--sort={key}" for key in self.settings.sort_order.split(",") if key
-        ]
+        command += [f"--sort={key}" for key in self.order()]
         rows: list[Row] = []
         for ref_type in ref_types:
             result = git(*command, f"refs/{ref_type}")
@@ -1362,6 +1469,11 @@ class Fgb:
             if len(row.author) > AUTHOR_TRIM_WIDTH and "/" in row.author:
                 row.author = f".../{row.author.split('/', 1)[1]}"
             self.author_width = max(self.author_width, len(row.author))
+
+    def reserve_mark(self) -> None:
+        """Room for the sort mark in the author column's title, so that the
+        columns line up whichever one is sorted."""
+        self.author_width = max(self.author_width, len(COLUMN_AUTHOR) + 2)
 
     def set_spacer(self, list_type: str) -> None:
         def spacer(total: int, count: int) -> int:
@@ -1442,22 +1554,22 @@ class Fgb:
         return lines
 
     def column_row(self, wt_column: bool) -> str:
+        """The picker's column titles, the sorted one marked."""
+
         def pad(width: int) -> str:
             return " " * max(abs(width), 1)
 
-        text = COLUMN_BRANCH + pad(
-            self.branch_width + 2 - len(COLUMN_BRANCH) + self.spacer
-        )
+        branch = self.column_title(COLUMN_BRANCH)
+        author = self.column_title(COLUMN_AUTHOR)
+        text = branch + pad(self.branch_width + 2 - len(branch) + self.spacer)
         if wt_column and self.show_wt_path:
             text += "WT" + pad(self.wt_path_width - 2 + self.spacer)
         elif wt_column and self.show_wt_flag:
             text += "W" + pad(1 - 1 + self.spacer)
         if self.show_author:
-            text += COLUMN_AUTHOR + pad(
-                self.author_width - len(COLUMN_AUTHOR) + self.spacer
-            )
+            text += author + pad(self.author_width - len(author) + self.spacer)
         if self.show_date:
-            text += COLUMN_DATE
+            text += self.column_title(COLUMN_DATE)
         return text
 
     def format_wt_path(self, path: str) -> str:
@@ -1492,56 +1604,71 @@ class Fgb:
 
     def pick(
         self,
-        lines: Sequence[str],
+        render: Callable[[], tuple[list[str], str]],
         title: str,
         actions: Sequence[str],
-        columns: str,
     ) -> tuple[str, list[str]] | None:
         """Show the picker; return (action, chosen row tokens) or None.
 
-        The action is one of `actions`, or "" for Enter.
+        `render` gives the rows and the column titles in the current order.
+        The action is one of `actions`, or "" for Enter. The VIEW_ACTIONS
+        keys re-sort the rows: fzf restarts with the same query.
         """
         self.fzf_ver = self.fzf_ver or fzf_version()
         args, env = self.fzf_args()
-        keys = [self.settings.keys[action] for action in actions]
-        header = f"{title}: " + ", ".join(
-            f"{key}:{action}" for key, action in zip(keys, actions, strict=True)
+        expected = (*actions, *VIEW_ACTIONS)
+        keys = {self.settings.keys[action]: action for action in expected}
+        hints = ", ".join(
+            f"{self.settings.keys[action]}:{action}" for action in actions
         )
         binds = bind_keys(args)
         if binds:
-            header += f", {binds}"
-        command = [
-            "fzf",
-            "--height",
-            "80%",
-            "--reverse",
-            *(["--no-color"] if COLOR.mode == "never" else []),
-            *args,
-            f"--expect={','.join(keys)}",
-            "--header",
-            f"{header}\n{columns}",
-        ]
-        if self.query:
-            command.append(f"--query={self.query}")
-        log_command(command, env=env)
-        result = subprocess.run(
-            command,
-            input="".join(f"{line}\n" for line in lines),
-            stdout=subprocess.PIPE,
-            text=True,
-            env=env,
-            check=False,
+            hints += f", {binds}"
+        view_hints = ", ".join(
+            f"{self.settings.keys[action]}:{action}" for action in VIEW_ACTIONS
         )
-        log_command(command, result.returncode, ANSI_ESCAPE.sub("", result.stdout))
-        output = ANSI_ESCAPE.sub("", result.stdout).rstrip("\n").split("\n")
-        key, selected = output[0], [line for line in output[1:] if line]
-        if not selected:
-            LOG.info("Nothing picked in fzf")
-            return None
-        action = dict(zip(keys, actions, strict=True)).get(key, "")
-        tokens = [line.split(" ", 1)[0] for line in selected]
-        LOG.info(f"Picked {', '.join(tokens)} with {key or 'enter'}")
-        return action, tokens
+        while True:
+            lines, columns = render()
+            command = [
+                "fzf",
+                "--height",
+                "80%",
+                "--reverse",
+                *(["--no-color"] if COLOR.mode == "never" else []),
+                *args,
+                "--print-query",
+                f"--expect={','.join(keys)}",
+                "--header",
+                f"{titled(title, self.describe_order())}: {hints}\n"
+                f"View: {view_hints}\n{columns}",
+            ]
+            if self.query:
+                command.append(f"--query={self.query}")
+            log_command(command, env=env)
+            result = subprocess.run(
+                command,
+                input="".join(f"{line}\n" for line in lines),
+                stdout=subprocess.PIPE,
+                text=True,
+                env=env,
+                check=False,
+            )
+            output = ANSI_ESCAPE.sub("", result.stdout)
+            log_command(command, result.returncode, output)
+            # The query, the --expect key ("" for Enter), the selected rows
+            query, key, *selected = [*output.rstrip("\n").split("\n"), "", ""]
+            action = keys.get(key, "")
+            if action in VIEW_ACTIONS:
+                self.query = query
+                self.change_order(action)
+                continue
+            selected = [line for line in selected if line]
+            if not selected:
+                LOG.info("Nothing picked in fzf")
+                return None
+            tokens = [line.split(" ", 1)[0] for line in selected]
+            LOG.info(f"Picked {', '.join(tokens)} with {key or 'enter'}")
+            return action, tokens
 
     def prompt_text(self, message: str, initial: str) -> str | None:
         """Edit a line that starts as `initial`; None when cancelled.
@@ -2148,14 +2275,15 @@ class Fgb:
         return 0
 
     def branch_manage(self) -> int:
-        self.rows = self.git_branch_list(self.settings.branch_type)
-        self.set_widths(self.rows)
-        self.set_spacer("branch")
+        def render() -> tuple[list[str], str]:
+            self.rows = self.git_branch_list(self.settings.branch_type)
+            self.set_widths(self.rows)
+            self.reserve_mark()
+            self.set_spacer("branch")
+            return self.branch_lines(), self.column_row(wt_column=False)
+
         picked = self.pick(
-            self.branch_lines(),
-            "Manage Git Branches",
-            PICKER_ACTIONS["branch manage"],
-            self.column_row(wt_column=False),
+            render, "Manage Git Branches", PICKER_ACTIONS["branch manage"]
         )
         if picked is None:
             return 0
@@ -2201,38 +2329,45 @@ class Fgb:
                 "with it."
             )
         self.load_worktrees()
+        if subcommand == "list":
+            self.load_worktree_rows(subcommand)
+            for line in self.worktree_lines():
+                emit(line)
+            return 0
+
+        def render() -> tuple[list[str], str]:
+            self.load_worktree_rows(subcommand)
+            self.reserve_mark()
+            if subcommand == "add":
+                self.set_spacer("worktree")
+                return self.branch_lines(), self.column_row(wt_column=False)
+            return self.worktree_lines(), self.column_row(wt_column=True)
+
+        path = f"worktree {subcommand}"
+        picked = self.pick(render, PICKER_TITLES[path], PICKER_ACTIONS[path])
+        if picked is None:
+            return 0
+        delete = self.delete_branches if subcommand == "add" else self.delete_worktrees
+        return self.act(*picked, delete)
+
+    def load_worktree_rows(self, subcommand: str) -> None:
+        """The rows a worktree command lists, in the current order."""
         branch_type = self.settings.branch_type
         keep = set(self.wt_refs) if subcommand in ("list", "manage") else None
         rows = self.git_branch_list(branch_type, keep)
         if branch_type in ("local", "all"):
             rows = self.detached_rows() + rows
-        self.rows = rows
+        # The widths come from all rows, also those `add` leaves out
         self.set_widths(rows)
-        if subcommand == "list":
-            for line in self.worktree_lines():
-                emit(line)
-            return 0
-        path = f"worktree {subcommand}"
-        delete = self.delete_worktrees
         if subcommand == "add":
             # Branches that have a worktree are not offered, nor remote
             # branches whose local counterpart has one (selecting them jumps)
-            self.rows = [
+            rows = [
                 row
-                for row in self.rows
+                for row in rows
                 if row.ref not in self.wt_paths and row.ref not in self.remote_wt
             ]
-            self.set_spacer("worktree")
-            lines = self.branch_lines()
-            columns = self.column_row(wt_column=False)
-            delete = self.delete_branches
-        else:
-            lines = self.worktree_lines()
-            columns = self.column_row(wt_column=True)
-        picked = self.pick(lines, PICKER_TITLES[path], PICKER_ACTIONS[path], columns)
-        if picked is None:
-            return 0
-        return self.act(*picked, delete)
+        self.rows = rows
 
 
 def reset_prompt(

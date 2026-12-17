@@ -29,17 +29,20 @@ def test_branch_manage_picker(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(plain)
+    monkeypatch.setattr(fgb, "unicode_ok", lambda stream: True)
     assert run(capfd, "branch", "manage", "ma") == (0, "", "")
     call = stub.calls()[0]
     args = call["args"]
     assert args[:4] == ["--height", "80%", "--reverse", "--ansi"]
     assert "--multi" in args
-    assert "--expect=ctrl-d,ctrl-alt-d,ctrl-o,alt-n" in args
+    assert "--print-query" in args
+    assert "--expect=ctrl-d,ctrl-alt-d,ctrl-o,alt-n,alt-s,alt-r" in args
     assert "--query=ma" in args
     assert header(stub).split("\n") == [
-        "Manage Git Branches: ctrl-d:del, ctrl-alt-d:extended-del, ctrl-o:info, "
-        "alt-n:fork, ctrl-y:accept, ctrl-t:toggle+down",
-        "Branch      Author    Date",
+        "Manage Git Branches (by date): ctrl-d:del, ctrl-alt-d:extended-del, "
+        "ctrl-o:info, alt-n:fork, ctrl-y:accept, ctrl-t:toggle+down",
+        "View: alt-s:sort, alt-r:reverse",
+        "Branch      Author      Date \u25bc",
     ]
     preview = args[args.index("--preview") + 1]
     assert preview.endswith(" _preview {1}")
@@ -47,7 +50,7 @@ def test_branch_manage_picker(
     assert call["shell"] == "/bin/sh"
     rows = fgb.ANSI_ESCAPE.sub("", call["stdin"]).splitlines()
     assert [row.split(" ", 1)[0] for row in rows] == ["[locked]", "[main]", "[spaced]"]
-    assert rows[1].startswith("[main]      test      (")
+    assert rows[1].startswith("[main]      test        (")
 
 
 def test_worktree_pickers(
@@ -62,16 +65,17 @@ def test_worktree_pickers(
     run(capfd, "worktree", "add")
     run(capfd, "worktree", "total")
     assert header(stub, 0).startswith(
-        "Manage Git Worktrees: ctrl-x:del, ctrl-alt-d:extended-del, ctrl-o:info, "
+        "Manage Git Worktrees (by date): ctrl-x:del, ctrl-alt-d:extended-del, "
+        "ctrl-o:info, "
     )
-    assert header(stub, 0).split("\n")[1].startswith("Branch      WT ")
+    assert header(stub, 0).split("\n")[2].startswith("Branch      WT ")
     keys = "ctrl-x:del, ctrl-alt-d:extended-del, ctrl-o:info, ctrl-v:verbose, "
     keys += "alt-n:fork, alt-N:fork-verbose"
-    assert header(stub, 1).startswith(f"Add a Git Worktree: {keys}")
-    assert " WT " not in header(stub, 1).split("\n")[1]
-    assert header(stub, 2).startswith(f"Manage Git Worktrees (total): {keys}")
+    assert header(stub, 1).startswith(f"Add a Git Worktree (by date): {keys}")
+    assert " WT " not in header(stub, 1).split("\n")[2]
+    assert header(stub, 2).startswith(f"Manage Git Worktrees (total, by date): {keys}")
     assert (
-        "--expect=ctrl-x,ctrl-alt-d,ctrl-o,ctrl-v,alt-n,alt-N"
+        "--expect=ctrl-x,ctrl-alt-d,ctrl-o,ctrl-v,alt-n,alt-N,alt-s,alt-r"
         in stub.calls()[1]["args"]
     )
     # manage lists worktrees only; add lists branches without one

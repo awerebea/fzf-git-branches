@@ -64,9 +64,10 @@ class Stub:
         queue.append({"out": out, "rc": rc})
         queue_file.write_text(json.dumps(queue))
 
-    def pick(self, *rows: str, key: str = "") -> None:
-        """Answer a picker: the pressed --expect key and the chosen rows."""
-        self.respond("".join(f"{line}\n" for line in (key, *rows)))
+    def pick(self, *rows: str, key: str = "", query: str = "") -> None:
+        """Answer a picker: the query, the pressed --expect key and the
+        chosen rows."""
+        self.respond("".join(f"{line}\n" for line in (query, key, *rows)))
 
     def type(self, text: str) -> None:
         """Answer a prompt_text() line editor."""
