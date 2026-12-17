@@ -189,5 +189,93 @@ def test_info_level_reports_the_order(
 
 def test_help_lists_the_view_keys(capfd: pytest.CaptureFixture[str]) -> None:
     out = run(capfd, "worktree", "total", "--help")[1]
-    assert "alt-s          sort by the next column: date, branch name, author" in out
+    assert (
+        "alt-s          sort by the next column: date, branch name, worktree, author"
+        in out
+    )
     assert "alt-r          reverse the sort order" in out
+
+
+@pytest.fixture
+def worktrees(plain: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """plain with two branches without a worktree and a detached worktree
+    whose path sorts last."""
+    git("branch", "free", cwd=plain)
+    git("branch", "aaa", cwd=plain)
+    git("worktree", "add", "-q", "--detach", str(tmp_path / "zz-det"), cwd=plain)
+    monkeypatch.chdir(plain)
+    monkeypatch.setattr(fgb, "unicode_ok", lambda stream: True)
+    return plain
+
+
+def test_sort_by_worktree(
+    worktrees: Path, stub: Stub, capfd: pytest.CaptureFixture[str]
+) -> None:
+    head = git("rev-parse", "--short=7", "HEAD", cwd=worktrees)
+    for _ in range(2):
+        stub.pick(key="alt-s")
+    stub.pick(key="alt-r")
+    stub.pick(key="alt-s")
+    run(capfd, "worktree", "total")
+    # The worktree comes after the branch name, before the author
+    assert "by worktree)" in header(stub, 2)[0]
+    assert header(stub, 2)[2].split()[:3] == ["Branch", "WT", "\u25b2"]
+    # Paths A-Z (plain, plain-wt-locked, with space/wt, zz-det); the
+    # detached worktree is sorted too; branches without one come last
+    placed = ["[main]", "[locked]", "[spaced]", f"{{{head}}}"]
+    assert tokens(stub, 2) == [*placed, "[aaa]", "[free]"]
+    # Reversed: paths Z-A, and those without a worktree still last
+    assert "by worktree, reversed)" in header(stub, 3)[0]
+    assert header(stub, 3)[2].split()[:3] == ["Branch", "WT", "\u25bc"]
+    assert tokens(stub, 3)[:4] == placed[::-1]
+    assert sorted(tokens(stub, 3)[4:]) == ["[aaa]", "[free]"]
+    assert "by author, reversed)" in header(stub, 4)[0]
+    # Out of the worktree order, the detached worktree is back on top
+    assert tokens(stub, 4)[0] == f"{{{head}}}"
+
+
+def test_worktree_column_only_where_shown(
+    worktrees: Path, stub: Stub, capfd: pytest.CaptureFixture[str]
+) -> None:
+    stub.pick(key="alt-s")
+    stub.pick(key="alt-s")
+    run(capfd, "worktree", "manage")
+    assert "by worktree)" in header(stub, 2)[0]
+    for command in (["branch", "manage"], ["worktree", "add"]):
+        stub.pick(key="alt-s")
+        stub.pick(key="alt-s")
+        run(capfd, *command)
+        assert "(by author)" in header(stub, -1)[0]
+
+
+def test_sort_by_the_worktree_flag(
+    worktrees: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Too narrow for the paths: the column is only a + flag, still sorted by
+    # the path it hides
+    monkeypatch.setenv("COLUMNS", "60")
+    head = git("rev-parse", "--short=7", "HEAD", cwd=worktrees)
+    stub.pick(key="alt-s")
+    stub.pick(key="alt-s")
+    stub.pick(key="alt-r")
+    run(capfd, "worktree", "total")
+    titles = header(stub, 2)[2]
+    assert titles.split()[:3] == ["Branch", "W", "\u25b2"]
+    rows = fgb.ANSI_ESCAPE.sub("", stub.calls()[2]["stdin"]).splitlines()
+    assert [row.split(" ", 1)[0] for row in rows][:3] == [
+        "[main]",
+        "[locked]",
+        "[spaced]",
+    ]
+    # The flag lines up with its title, and so does the next column
+    assert rows[0][titles.index("W")] == "+"
+    assert rows[-1][titles.index("W")] == " "
+    assert titles.index("Author") == rows[0].index("test")
+    assert header(stub, 3)[2].split()[:3] == ["Branch", "W", "\u25bc"]
+    assert [
+        row.split(" ", 1)[0]
+        for row in fgb.ANSI_ESCAPE.sub("", stub.calls()[3]["stdin"]).splitlines()
+    ][:4] == [f"{{{head}}}", "[spaced]", "[locked]", "[main]"]

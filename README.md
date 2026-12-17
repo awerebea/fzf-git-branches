@@ -14,8 +14,8 @@ changes the directory of your shell.
   worktree, carrying uncommitted changes over.
 - Optionally land in the same subdirectory of the worktree you switch to.
 - Integrated with `fzf`, with a `git log` graph preview.
-- Re-sort the picker by date, branch name or author, or reverse it, without
-  leaving it.
+- Re-sort the picker by date, branch name, worktree or author, or reverse it,
+  without leaving it.
 - Confirmation dialogs answered with a single key.
 - Colored output, columns that adapt to the terminal width.
 - Shell integration for bash, zsh, sh (dash, ksh), fish, nushell and
@@ -203,7 +203,7 @@ In the picker (change the action keys with the `FGB_BINDKEY_*` settings):
 | `ctrl-v`       | `FGB_BINDKEY_VERBOSE`            | Ask for the new worktree's path even with `--confirm`               |
 | `alt-n`        | `FGB_BINDKEY_NEW_BRANCH`         | Fork the branch; in `worktree` commands also add a worktree for it  |
 | `alt-N`        | `FGB_BINDKEY_NEW_BRANCH_VERBOSE` | Fork and add a worktree, always asking for its path                 |
-| `alt-s`        | `FGB_BINDKEY_SORT`               | Sort by the next column: date, branch name, author (see below)      |
+| `alt-s`        | `FGB_BINDKEY_SORT`               | Sort by the next column: date, branch name, worktree, author (see below) |
 | `alt-r`        | `FGB_BINDKEY_REVERSE`            | Reverse the sort order                                              |
 
 Extended delete: deleting a worktree offers to delete its branch (as plain
@@ -217,9 +217,9 @@ with `FGB_FZF_OPTS`.
 
 The picker starts in the order of `-s/--sort` (`FGB_SORT_ORDER`). `alt-s`
 sorts by the next column, each in its natural order: date (newest first),
-branch name (A-Z), author (A-Z), then date again. `alt-r` reverses the
-current order, and the reversal stays when `alt-s` moves on. The query is
-kept; the selection is not.
+branch name (A-Z), worktree path (A-Z), author (A-Z), then date again.
+`alt-r` reverses the current order, and the reversal stays when `alt-s` moves
+on. The query is kept; the selection is not.
 
 The header says what the order is, and the sorted column's title is marked
 with `▼` (descending) or `▲` (ascending), or `v` and `^` when the terminal
@@ -236,8 +236,16 @@ The date and author columns sort by the field their format shows: with
 `-u '%(authoremail) %(authorname)'` the author sorts by `authoremail`. A
 configured order that is not one of these columns (`-authordate,refname`
 with the default formats) is shown as it is, with no column marked; `alt-r`
-reverses it, and `alt-s` goes on with the date. Detached worktrees stay at
-the top whatever the order.
+reverses it, and `alt-s` goes on with the date.
+
+The worktree step is there only where the `WT` column is: in `worktree
+manage` and `worktree total`. Rows are sorted by the path as the column shows
+it (see `-p`); branches without a worktree have nothing to sort by, so they
+stay last in both directions, in the order they had. When the terminal is too
+narrow for the paths and the column is only a `+` flag (`W`), the rows are
+still sorted by the hidden paths.
+
+Detached worktrees stay at the top in every other order.
 
 ### Keeping the subdirectory
 

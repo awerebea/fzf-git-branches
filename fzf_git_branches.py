@@ -171,11 +171,28 @@ BRACKETS = {"local": ("[", "]"), "remote": ("(", ")"), "detached": ("{", "}")}
 COLUMN_BRANCH = "Branch"
 COLUMN_AUTHOR = "Author"
 COLUMN_DATE = "Date"
+COLUMN_WT = "WT"
+# The worktree column when there is no room for paths: + marks a worktree
+COLUMN_WT_FLAG = "W"
 # Columns the sort key cycles through, each in its natural order: newest
 # first for the date, A-Z for the others
-SORT_COLUMNS = ("date", "branch", "author")
-SORT_TITLES = {"date": COLUMN_DATE, "branch": COLUMN_BRANCH, "author": COLUMN_AUTHOR}
-SORT_LABELS = {"date": "date", "branch": "branch name", "author": "author"}
+SORT_COLUMNS = ("date", "branch", "worktree", "author")
+# The worktree column is sorted by fgb, the others by git
+GIT_SORT_COLUMNS = ("date", "branch", "author")
+# Column title -> the SORT_COLUMNS column it shows
+SORT_TITLES = {
+    COLUMN_DATE: "date",
+    COLUMN_BRANCH: "branch",
+    COLUMN_AUTHOR: "author",
+    COLUMN_WT: "worktree",
+    COLUMN_WT_FLAG: "worktree",
+}
+SORT_LABELS = {
+    "date": "date",
+    "branch": "branch name",
+    "worktree": "worktree",
+    "author": "author",
+}
 # The sorted column's mark: descending, ascending; ASCII where the terminal
 # cannot show the triangles (see unicode_ok)
 SORT_MARKS = ("\u25bc", "\u25b2")  # down and up triangles
@@ -316,7 +333,7 @@ PICKER_KEY_HELP = {
     "verbose": "ask for the worktree path even with --confirm",
     "fork": "fork the branch under the cursor (and add a worktree for it)",
     "fork-verbose": "fork and always ask for the worktree path",
-    "sort": "sort by the next column: date, branch name, author",
+    "sort": "sort by the next column: date, branch name, worktree, author",
     "reverse": "reverse the sort order",
 }
 INIT_EPILOG = f"""\
@@ -1341,8 +1358,13 @@ class Fgb:
         # keys) and whether it is reversed; the sort and reverse keys change it
         self.sort_column = ""
         self.sort_reverse = False
+        # Whether the picker shows the worktree column, which it can then be
+        # sorted by
+        self.wt_column = False
+        # The worktree flag column's width: room for a sort mark in pickers
+        self.flag_width = 1
         configured = sort_keys(settings.sort_order)
-        for column in SORT_COLUMNS:
+        for column in GIT_SORT_COLUMNS:
             if configured in (self.column_keys(column), flip(self.column_keys(column))):
                 self.sort_column = column
                 self.sort_reverse = configured != self.column_keys(column)
@@ -1351,7 +1373,7 @@ class Fgb:
     # -- sort order --------------------------------------------------------
 
     def column_keys(self, column: str) -> list[str]:
-        """The --sort keys of a SORT_COLUMNS column in its natural order."""
+        """The --sort keys of a GIT_SORT_COLUMNS column in its natural order."""
         if column == "date":
             return [f"-{format_field(self.date_format) or 'committerdate'}"]
         if column == "author":
@@ -1359,8 +1381,9 @@ class Fgb:
         return ["refname"]
 
     def order(self) -> list[str]:
-        """The --sort keys in effect."""
-        if self.sort_column:
+        """The --sort keys in effect; by worktree, those of the rows without
+        one, as configured."""
+        if self.sort_column in GIT_SORT_COLUMNS:
             keys = self.column_keys(self.sort_column)
         else:
             keys = sort_keys(self.settings.sort_order)
@@ -1371,9 +1394,14 @@ class Fgb:
         if action == "reverse":
             self.sort_reverse = not self.sort_reverse
         else:
+            columns = [
+                column
+                for column in SORT_COLUMNS
+                if column != "worktree" or self.wt_column
+            ]
             # From the configured order, the first column comes next
-            index = SORT_COLUMNS.index(self.sort_column) + 1 if self.sort_column else 0
-            self.sort_column = SORT_COLUMNS[index % len(SORT_COLUMNS)]
+            index = columns.index(self.sort_column) + 1 if self.sort_column else 0
+            self.sort_column = columns[index % len(columns)]
         LOG.info(f"Sorting {self.describe_order()}: --sort={','.join(self.order())}")
 
     def describe_order(self) -> str:
@@ -1385,7 +1413,7 @@ class Fgb:
 
     def column_title(self, title: str) -> str:
         """A column's title, with SORT_MARKS when the rows are sorted by it."""
-        if not self.sort_column or SORT_TITLES[self.sort_column] != title:
+        if not self.sort_column or SORT_TITLES[title] != self.sort_column:
             return title
         descending = (self.sort_column == "date") != self.sort_reverse
         down, up = SORT_MARKS if unicode_ok(sys.stderr) else SORT_MARKS_ASCII
@@ -1471,9 +1499,12 @@ class Fgb:
             self.author_width = max(self.author_width, len(row.author))
 
     def reserve_mark(self) -> None:
-        """Room for the sort mark in the author column's title, so that the
-        columns line up whichever one is sorted."""
+        """Room for the sort mark in the titles of the author and worktree
+        columns, so that the columns line up whichever one is sorted."""
         self.author_width = max(self.author_width, len(COLUMN_AUTHOR) + 2)
+        if self.wt_column:
+            self.wt_path_width = max(self.wt_path_width, len(COLUMN_WT) + 2)
+            self.flag_width = len(COLUMN_WT_FLAG) + 2
 
     def set_spacer(self, list_type: str) -> None:
         def spacer(total: int, count: int) -> int:
@@ -1500,7 +1531,7 @@ class Fgb:
         if total > self.width:
             self.show_wt_path = False
             self.show_wt_flag = True
-            total = total - self.wt_path_width + 1
+            total = total - self.wt_path_width + self.flag_width
         if total > self.width:
             self.show_author = False
             total -= self.author_width
@@ -1549,7 +1580,8 @@ class Fgb:
                 shown = self.format_wt_path(path) if path else " "
                 text += gap + paint(shown.ljust(self.wt_path_width), COLOR_BOLD)
             if self.show_wt_flag:
-                text += gap + paint("+" if path else " ", COLOR_BOLD)
+                flag = ("+" if path else "").ljust(self.flag_width)
+                text += gap + paint(flag, COLOR_BOLD)
             lines.append(text + self.tail_cells(row))
         return lines
 
@@ -1563,9 +1595,11 @@ class Fgb:
         author = self.column_title(COLUMN_AUTHOR)
         text = branch + pad(self.branch_width + 2 - len(branch) + self.spacer)
         if wt_column and self.show_wt_path:
-            text += "WT" + pad(self.wt_path_width - 2 + self.spacer)
+            wt = self.column_title(COLUMN_WT)
+            text += wt + pad(self.wt_path_width - len(wt) + self.spacer)
         elif wt_column and self.show_wt_flag:
-            text += "W" + pad(1 - 1 + self.spacer)
+            wt = self.column_title(COLUMN_WT_FLAG)
+            text += wt + pad(self.flag_width - len(wt) + self.spacer)
         if self.show_author:
             text += author + pad(self.author_width - len(author) + self.spacer)
         if self.show_date:
@@ -2344,6 +2378,7 @@ class Fgb:
             return self.worktree_lines(), self.column_row(wt_column=True)
 
         path = f"worktree {subcommand}"
+        self.wt_column = subcommand != "add"
         picked = self.pick(render, PICKER_TITLES[path], PICKER_ACTIONS[path])
         if picked is None:
             return 0
@@ -2367,6 +2402,16 @@ class Fgb:
                 for row in rows
                 if row.ref not in self.wt_paths and row.ref not in self.remote_wt
             ]
+        if self.sort_column == "worktree" and self.wt_column:
+            # By the path as shown, even when only the flag is; the rows
+            # without a worktree have nothing to sort by and stay last, in
+            # the git order
+            placed = [row for row in rows if self.row_worktree(row)]
+            placed.sort(
+                key=lambda row: self.format_wt_path(self.row_worktree(row)),
+                reverse=self.sort_reverse,
+            )
+            rows = placed + [row for row in rows if not self.row_worktree(row)]
         self.rows = rows
 
 

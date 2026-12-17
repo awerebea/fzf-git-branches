@@ -59,7 +59,7 @@ FGB_BINDKEY_INFO=ctrl-o               # default -- show branch info
 FGB_BINDKEY_VERBOSE=ctrl-v            # default -- force path confirmation when adding a worktree
 FGB_BINDKEY_NEW_BRANCH=alt-n          # default -- fork selected branch and create worktree
 FGB_BINDKEY_NEW_BRANCH_VERBOSE=alt-N  # default -- same but always prompt for path
-FGB_BINDKEY_SORT=alt-s                # default -- sort by the next column (date, branch, author)
+FGB_BINDKEY_SORT=alt-s                # default -- sort by the next column (date, branch, worktree, author)
 FGB_BINDKEY_REVERSE=alt-r             # default -- reverse the sort order
 
 # ---------------------------------------------------------------------------
