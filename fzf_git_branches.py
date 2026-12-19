@@ -168,9 +168,9 @@ EXIT_NO_REPO = 128
 US = "\x1f"
 DETACHED_PREFIX = "detached/heads/"
 BRACKETS = {"local": ("[", "]"), "remote": ("(", ")"), "detached": ("{", "}")}
-COLUMN_BRANCH = "Branch"
-COLUMN_AUTHOR = "Author"
-COLUMN_DATE = "Date"
+COLUMN_BRANCH = "BRANCH"
+COLUMN_AUTHOR = "AUTHOR"
+COLUMN_DATE = "DATE"
 COLUMN_WT = "WT"
 # The worktree column when there is no room for paths: + marks a worktree
 COLUMN_WT_FLAG = "W"
@@ -197,6 +197,9 @@ SORT_LABELS = {
 # cannot show the triangles (see unicode_ok)
 SORT_MARKS = ("\u25bc", "\u25b2")  # down and up triangles
 SORT_MARKS_ASCII = ("v", "^")
+# The line under the picker's column titles, and its ASCII form
+RULE = "\u2500"
+RULE_ASCII = "-"
 # Author names longer than this that contain "/" are shortened to ".../rest"
 AUTHOR_TRIM_WIDTH = 25
 # Spaces between columns, at most
@@ -209,6 +212,7 @@ COLOR_YELLOW = "\033[33m"
 COLOR_BLUE = "\033[34m"
 COLOR_MAGENTA = "\033[35m"
 COLOR_BOLD = "\033[1m"
+COLOR_DIM = "\033[2m"
 COLOR_RED_BOLD = "\033[1;31m"
 COLOR_GREEN_BOLD = "\033[1;32m"
 COLOR_YELLOW_BOLD = "\033[1;33m"
@@ -882,13 +886,13 @@ def colors_on() -> bool:
 
 
 def unicode_ok(stream: TextIO) -> bool:
-    """Whether `stream` can show SORT_MARKS: both its encoding and the
+    """Whether `stream` can show SORT_MARKS and RULE: both its encoding and the
     locale's character set, which tells what the terminal is set up for
     (Python's UTF-8 mode makes the stream UTF-8 even in the C locale)."""
     encodings = (getattr(stream, "encoding", None), locale.nl_langinfo(locale.CODESET))
     try:
         for encoding in encodings:
-            "".join(SORT_MARKS).encode(encoding or "ascii")
+            "".join((*SORT_MARKS, RULE)).encode(encoding or "ascii")
     except (UnicodeEncodeError, LookupError):
         return False
     return True
@@ -1201,7 +1205,23 @@ def default_fzf_args() -> list[str]:
     ]
 
 
-def bind_keys(args: Sequence[str]) -> str:
+def key_hints(hints: Sequence[str]) -> str:
+    """`key:action` hints for the picker header, the keys highlighted."""
+    texts = []
+    for hint in hints:
+        key, _, action = hint.partition(":")
+        texts.append(paint(key, COLOR_YELLOW_BOLD) + paint(f":{action}", COLOR_DIM))
+    return ", ".join(texts)
+
+
+def table_header(titles: str, lines: Sequence[str]) -> str:
+    """The column titles over a rule as wide as the table."""
+    rule = RULE if unicode_ok(sys.stderr) else RULE_ASCII
+    width = max(len(ANSI_ESCAPE.sub("", line)) for line in (titles, *lines))
+    return f"{paint(titles, COLOR_BOLD)}\n{paint(rule * width, COLOR_RED)}"
+
+
+def bind_keys(args: Sequence[str]) -> list[str]:
     """The --bind values in fzf arguments, for the picker header."""
     values: list[str] = []
     for i, arg in enumerate(args):
@@ -1209,7 +1229,7 @@ def bind_keys(args: Sequence[str]) -> str:
             values.append(arg.removeprefix("--bind="))
         elif arg == "--bind" and i + 1 < len(args):
             values.append(args[i + 1])
-    return ", ".join(",".join(values).split(",")) if values else ""
+    return ",".join(values).split(",") if values else []
 
 
 def parse_row(token: str) -> tuple[str, str]:
@@ -1652,29 +1672,32 @@ class Fgb:
         args, env = self.fzf_args()
         expected = (*actions, *VIEW_ACTIONS)
         keys = {self.settings.keys[action]: action for action in expected}
-        hints = ", ".join(
-            f"{self.settings.keys[action]}:{action}" for action in actions
+        hints = key_hints(
+            [f"{self.settings.keys[action]}:{action}" for action in actions]
+            + bind_keys(args)
         )
-        binds = bind_keys(args)
-        if binds:
-            hints += f", {binds}"
-        view_hints = ", ".join(
-            f"{self.settings.keys[action]}:{action}" for action in VIEW_ACTIONS
+        view_hints = key_hints(
+            [f"{self.settings.keys[action]}:{action}" for action in VIEW_ACTIONS]
         )
+        # Header text without a color of its own in the terminal's default
+        # color, not in the header color of the fzf theme
+        color = ["--color=header:-1"] if colors_on() else []
         while True:
             lines, columns = render()
+            heading = titled(title, self.describe_order())
             command = [
                 "fzf",
                 "--height",
                 "80%",
                 "--reverse",
-                *(["--no-color"] if COLOR.mode == "never" else []),
+                *(["--no-color"] if COLOR.mode == "never" else color),
                 *args,
                 "--print-query",
                 f"--expect={','.join(keys)}",
                 "--header",
-                f"{titled(title, self.describe_order())}: {hints}\n"
-                f"View: {view_hints}\n{columns}",
+                f"{paint(f'{heading}:', COLOR_BLUE_BOLD)} {hints}\n"
+                f"{paint('View:', COLOR_BLUE_BOLD)} {view_hints}\n\n"
+                f"{table_header(columns, lines)}",
             ]
             if self.query:
                 command.append(f"--query={self.query}")

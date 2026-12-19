@@ -222,13 +222,15 @@ branch name (A-Z), worktree path (A-Z), author (A-Z), then date again.
 on. The query is kept; the selection is not.
 
 The header says what the order is, and the sorted column's title is marked
-with `▼` (descending) or `▲` (ascending), or `v` and `^` when the terminal
-cannot show them:
+with `▼` (descending) or `▲` (ascending). When the terminal cannot show them,
+the marks are `v` and `^`, and the line under the titles is drawn with `-`:
 
 ```text
 Manage Git Branches (by branch name): ctrl-d:del, ...
 View: alt-s:sort, alt-r:reverse
-Branch ▲                         Author      Date
+
+BRANCH ▲                         AUTHOR      DATE
+───────────────────────────────────────────────────────────────
 ```
 
 The date and author columns sort by the field their format shows: with
@@ -424,6 +426,10 @@ The default fzf options are:
 words. With the defaults, fzf runs the preview with `sh`; with your own
 options, fzf uses your `$SHELL` as usual, so write commands for it. The keys of
 `--bind` options are listed in the picker header.
+
+The picker also passes `--color=header:-1`, so that the column titles have the
+terminal's text color rather than the header color of your fzf theme. A
+`--color` in `FGB_FZF_OPTS` comes later and wins.
 
 ### Worktree path display
 

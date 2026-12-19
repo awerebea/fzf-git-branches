@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -12,7 +13,7 @@ from conftest import Stub, answer, commit_file, fgb, git, real, run
 
 def header(stub: Stub, call: int = 0) -> str:
     args = stub.calls()[call]["args"]
-    return str(args[args.index("--header") + 1])
+    return fgb.ANSI_ESCAPE.sub("", str(args[args.index("--header") + 1]))
 
 
 def branch_exists(repo: Path, name: str) -> bool:
@@ -33,22 +34,30 @@ def test_branch_manage_picker(
     assert run(capfd, "branch", "manage", "ma") == (0, "", "")
     call = stub.calls()[0]
     args = call["args"]
-    assert args[:4] == ["--height", "80%", "--reverse", "--ansi"]
+    assert args[:5] == [
+        "--height",
+        "80%",
+        "--reverse",
+        "--color=header:-1",
+        "--ansi",
+    ]
     assert "--multi" in args
     assert "--print-query" in args
     assert "--expect=ctrl-d,ctrl-alt-d,ctrl-o,alt-n,alt-s,alt-r" in args
     assert "--query=ma" in args
+    rows = fgb.ANSI_ESCAPE.sub("", call["stdin"]).splitlines()
     assert header(stub).split("\n") == [
         "Manage Git Branches (by date): ctrl-d:del, ctrl-alt-d:extended-del, "
         "ctrl-o:info, alt-n:fork, ctrl-y:accept, ctrl-t:toggle+down",
         "View: alt-s:sort, alt-r:reverse",
-        "Branch      Author      Date \u25bc",
+        "",
+        "BRANCH      AUTHOR      DATE \u25bc",
+        "\u2500" * max(map(len, rows)),
     ]
     preview = args[args.index("--preview") + 1]
     assert preview.endswith(" _preview {1}")
     # The built-in options are run by sh whatever the user's shell is
     assert call["shell"] == "/bin/sh"
-    rows = fgb.ANSI_ESCAPE.sub("", call["stdin"]).splitlines()
     assert [row.split(" ", 1)[0] for row in rows] == ["[locked]", "[main]", "[spaced]"]
     assert rows[1].startswith("[main]      test        (")
 
@@ -68,11 +77,11 @@ def test_worktree_pickers(
         "Manage Git Worktrees (by date): ctrl-x:del, ctrl-alt-d:extended-del, "
         "ctrl-o:info, "
     )
-    assert header(stub, 0).split("\n")[2].startswith("Branch      WT ")
+    assert header(stub, 0).split("\n")[3].startswith("BRANCH      WT ")
     keys = "ctrl-x:del, ctrl-alt-d:extended-del, ctrl-o:info, ctrl-v:verbose, "
     keys += "alt-n:fork, alt-N:fork-verbose"
     assert header(stub, 1).startswith(f"Add a Git Worktree (by date): {keys}")
-    assert " WT " not in header(stub, 1).split("\n")[2]
+    assert " WT " not in header(stub, 1).split("\n")[3]
     assert header(stub, 2).startswith(f"Manage Git Worktrees (total, by date): {keys}")
     assert (
         "--expect=ctrl-x,ctrl-alt-d,ctrl-o,ctrl-v,alt-n,alt-N,alt-s,alt-r"
@@ -83,6 +92,29 @@ def test_worktree_pickers(
     assert "[main]" in manage_rows
     assert "[spaced]" in manage_rows
     assert stub.calls()[1]["stdin"] == ""
+
+
+def test_header_colors(
+    plain: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(plain)
+    monkeypatch.setattr(fgb, "unicode_ok", lambda stream: False)
+    run(capfd, "branch", "manage")
+    run(capfd, "--color=never", "branch", "manage")
+    monkeypatch.setenv("NO_COLOR", "1")
+    run(capfd, "branch", "manage")
+    colored, *plain_calls = (call["args"] for call in stub.calls())
+    lines = colored[colored.index("--header") + 1].split("\n")
+    assert lines[0].startswith("\033[1;34mManage Git Branches (by date):\033[0m ")
+    assert "\033[1;33mctrl-d\033[0m\033[2m:del\033[0m, " in lines[0]
+    assert lines[3].startswith("\033[1mBRANCH ")
+    assert re.fullmatch(r"\033\[31m-+\033\[0m", lines[4])
+    for args in plain_calls:
+        assert "\033" not in args[args.index("--header") + 1]
+        assert "--color=header:-1" not in args
 
 
 def test_fzf_opts_replace_the_defaults(
@@ -100,7 +132,7 @@ def test_fzf_opts_replace_the_defaults(
     monkeypatch.chdir(plain)
     run(capfd, "branch", "manage")
     call = stub.calls()[0]
-    assert call["args"][3:6] == ["--ansi", "--bind", "ctrl-a:select-all"]
+    assert call["args"][4:7] == ["--ansi", "--bind", "ctrl-a:select-all"]
     assert "--preview" not in call["args"]
     assert header(stub).split("\n")[0].endswith("alt-n:fork, ctrl-a:select-all")
     # The user's own commands keep the user's shell

@@ -10,7 +10,7 @@ from conftest import Stub, commit_file, fgb, git, new_app, run
 
 def header(stub: Stub, call: int) -> list[str]:
     args = stub.calls()[call]["args"]
-    return str(args[args.index("--header") + 1]).split("\n")
+    return fgb.ANSI_ESCAPE.sub("", str(args[args.index("--header") + 1])).split("\n")
 
 
 def tokens(stub: Stub, call: int) -> list[str]:
@@ -49,23 +49,23 @@ def test_sort_and_reverse_keys(
     # Newest first by default
     assert header(stub, 0)[0].startswith("Manage Git Branches (by date): ")
     assert header(stub, 0)[1] == "View: alt-s:sort, alt-r:reverse"
-    assert header(stub, 0)[2].endswith("Date \u25bc")
+    assert header(stub, 0)[3].endswith("DATE \u25bc")
     assert tokens(stub, 0)[0] == "[zeta]"
     # The query is kept across the restarts
     assert "--query=a" in calls[1]["args"]
     assert "--query=al" in calls[3]["args"]
     assert header(stub, 1)[0].startswith("Manage Git Branches (by branch name): ")
-    assert header(stub, 1)[2].startswith("Branch \u25b2 ")
+    assert header(stub, 1)[3].startswith("BRANCH \u25b2 ")
     assert tokens(stub, 1) == ["[alpha]", "[locked]", "[main]", "[spaced]", "[zeta]"]
     assert "(by branch name, reversed)" in header(stub, 2)[0]
-    assert header(stub, 2)[2].startswith("Branch \u25bc ")
+    assert header(stub, 2)[3].startswith("BRANCH \u25bc ")
     assert tokens(stub, 2) == ["[zeta]", "[spaced]", "[main]", "[locked]", "[alpha]"]
     # The next column keeps the reversal: author Z-A
     assert "(by author, reversed)" in header(stub, 3)[0]
-    assert "Author \u25bc" in header(stub, 3)[2]
+    assert "AUTHOR \u25bc" in header(stub, 3)[3]
     assert tokens(stub, 3)[3:] == ["[alpha]", "[zeta]"]
     # Back to the date, reversed: oldest first
-    assert header(stub, 4)[2].endswith("Date \u25b2")
+    assert header(stub, 4)[3].endswith("DATE \u25b2")
     assert tokens(stub, 4)[-1] == "[zeta]"
 
 
@@ -76,11 +76,11 @@ def test_columns_line_up_with_the_mark(
     stub.pick(key="alt-s")
     run(capfd, "branch", "manage")
     for call in range(3):
-        titles = header(stub, call)[2]
+        titles = header(stub, call)[3]
         row = fgb.ANSI_ESCAPE.sub("", stub.calls()[call]["stdin"]).splitlines()[0]
         after = row[row.index("]") + 1 :]
-        assert titles.index("Author") == len(row) - len(after.lstrip())
-        assert titles.index("Date") == row.index("(")
+        assert titles.index("AUTHOR") == len(row) - len(after.lstrip())
+        assert titles.index("DATE") == row.index("(")
 
 
 def test_configured_order(
@@ -96,8 +96,8 @@ def test_configured_order(
     run(capfd, "branch", "manage")
     # Not one of the columns: shown as configured, and nothing is marked
     assert "(by refname,-committername): " in header(stub, 0)[0]
-    assert "\u25bc" not in header(stub, 0)[2]
-    assert "\u25b2" not in header(stub, 0)[2]
+    assert "\u25bc" not in header(stub, 0)[3]
+    assert "\u25b2" not in header(stub, 0)[3]
     assert tokens(stub, 0)[:2] == ["[locked]", "[main]"]
     assert "(by refname,-committername, reversed): " in header(stub, 1)[0]
     assert tokens(stub, 1)[:3] == ["[zeta]", "[alpha]", "[spaced]"]
@@ -151,8 +151,8 @@ def test_ascii_marks_and_custom_keys(
         in (stub.calls()[0]["args"])
     )
     assert header(stub, 0)[1] == "View: ctrl-s:sort, ctrl-r:reverse"
-    assert header(stub, 0)[2].endswith("Date v")
-    assert header(stub, 1)[2].startswith("Branch ^ ")
+    assert header(stub, 0)[3].endswith("DATE v")
+    assert header(stub, 1)[3].startswith("BRANCH ^ ")
 
 
 def test_worktree_pickers_resort(
@@ -219,14 +219,14 @@ def test_sort_by_worktree(
     run(capfd, "worktree", "total")
     # The worktree comes after the branch name, before the author
     assert "by worktree)" in header(stub, 2)[0]
-    assert header(stub, 2)[2].split()[:3] == ["Branch", "WT", "\u25b2"]
+    assert header(stub, 2)[3].split()[:3] == ["BRANCH", "WT", "\u25b2"]
     # Paths A-Z (plain, plain-wt-locked, with space/wt, zz-det); the
     # detached worktree is sorted too; branches without one come last
     placed = ["[main]", "[locked]", "[spaced]", f"{{{head}}}"]
     assert tokens(stub, 2) == [*placed, "[aaa]", "[free]"]
     # Reversed: paths Z-A, and those without a worktree still last
     assert "by worktree, reversed)" in header(stub, 3)[0]
-    assert header(stub, 3)[2].split()[:3] == ["Branch", "WT", "\u25bc"]
+    assert header(stub, 3)[3].split()[:3] == ["BRANCH", "WT", "\u25bc"]
     assert tokens(stub, 3)[:4] == placed[::-1]
     assert sorted(tokens(stub, 3)[4:]) == ["[aaa]", "[free]"]
     assert "by author, reversed)" in header(stub, 4)[0]
@@ -262,8 +262,8 @@ def test_sort_by_the_worktree_flag(
     stub.pick(key="alt-s")
     stub.pick(key="alt-r")
     run(capfd, "worktree", "total")
-    titles = header(stub, 2)[2]
-    assert titles.split()[:3] == ["Branch", "W", "\u25b2"]
+    titles = header(stub, 2)[3]
+    assert titles.split()[:3] == ["BRANCH", "W", "\u25b2"]
     rows = fgb.ANSI_ESCAPE.sub("", stub.calls()[2]["stdin"]).splitlines()
     assert [row.split(" ", 1)[0] for row in rows][:3] == [
         "[main]",
@@ -273,8 +273,8 @@ def test_sort_by_the_worktree_flag(
     # The flag lines up with its title, and so does the next column
     assert rows[0][titles.index("W")] == "+"
     assert rows[-1][titles.index("W")] == " "
-    assert titles.index("Author") == rows[0].index("test")
-    assert header(stub, 3)[2].split()[:3] == ["Branch", "W", "\u25bc"]
+    assert titles.index("AUTHOR") == rows[0].index("test")
+    assert header(stub, 3)[3].split()[:3] == ["BRANCH", "W", "\u25bc"]
     assert [
         row.split(" ", 1)[0]
         for row in fgb.ANSI_ESCAPE.sub("", stub.calls()[3]["stdin"]).splitlines()
