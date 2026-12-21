@@ -89,6 +89,7 @@ PICKER_KEYS = {
     "del": ("FGB_BINDKEY_DEL", "ctrl-d"),
     "extended-del": ("FGB_BINDKEY_EXTEND_DEL", "ctrl-alt-d"),
     "info": ("FGB_BINDKEY_INFO", "ctrl-o"),
+    "print": ("FGB_BINDKEY_PRINT", "alt-p"),
     "verbose": ("FGB_BINDKEY_VERBOSE", "ctrl-v"),
     "fork": ("FGB_BINDKEY_NEW_BRANCH", "alt-n"),
     "fork-verbose": ("FGB_BINDKEY_NEW_BRANCH_VERBOSE", "alt-N"),
@@ -133,6 +134,11 @@ INFO_MODES = ("preview", "fullscreen")
 INFO_LABEL = " Info "
 INFO_LABEL_HIDDEN = " Info  "
 FZF_INFO_PREVIEW_VERSION = (0, 49, 0)
+# The print key ends fzf with become (fzf 0.38), which runs the preview's
+# command in fzf's place; its output starts with this line, so that fgb
+# tells it from what fzf prints itself
+FZF_BECOME_VERSION = (0, 38, 0)
+PRINT_MARK = "@@fgb-print@@"
 # fzf placeholders ({}, {1}, {+f}, {q}); escaped as \{...} in the actions a
 # transform prints, so that fzf fills them in when it runs those actions
 FZF_PLACEHOLDER = re.compile(r"\{[^{}\s]*\}")
@@ -319,6 +325,7 @@ Configuration:
   FGB_BINDKEY_DEL                  delete key (ctrl-d)
   FGB_BINDKEY_EXTEND_DEL           extended delete key (ctrl-alt-d)
   FGB_BINDKEY_INFO                 info key (ctrl-o)
+  FGB_BINDKEY_PRINT                print the preview and quit key (alt-p)
   FGB_BINDKEY_VERBOSE              force path prompt key (ctrl-v)
   FGB_BINDKEY_NEW_BRANCH           fork branch key (alt-n)
   FGB_BINDKEY_NEW_BRANCH_VERBOSE   fork with custom path (alt-N)
@@ -353,6 +360,7 @@ PICKER_KEY_HELP = {
     "del": "delete the selected branches or worktrees",
     "extended-del": "delete, and also the linked local or remote branch",
     "info": "show branch information, until this key, esc or q",
+    "print": "print what the preview window shows (the info or the graph) and quit",
     "verbose": "ask for the worktree path even with --confirm",
     "fork": "fork the branch under the cursor (and add a worktree for it)",
     "fork-verbose": "fork and always ask for the worktree path",
@@ -547,8 +555,8 @@ PICKER_TITLES = {
     "worktree total": "Manage Git Worktrees (total)",
 }
 PICKER_ACTIONS = {
-    "branch manage": ("del", "extended-del", "info", "fork"),
-    "worktree manage": ("del", "extended-del", "info"),
+    "branch manage": ("del", "extended-del", "info", "print", "fork"),
+    "worktree manage": ("del", "extended-del", "info", "print"),
     "worktree add": ROW_ACTIONS,
     "worktree total": ROW_ACTIONS,
 }
@@ -671,7 +679,8 @@ def build_parser(
     info.add_argument("--key", default=PICKER_KEYS["info"][1])
     info.add_argument("--preview", action="store_true")
     # The preview mode's keys: print the fzf actions that switch the preview
-    info.add_argument("--switch", choices=("key", "esc", "q"))
+    info.add_argument("--switch", choices=("key", "esc", "q", "print"))
+    info.add_argument("--preview-command", default="")
     info.add_argument("--show", default="")
     info.add_argument("--back", default="")
     info.add_argument("row", nargs="?", default="")
@@ -1104,13 +1113,24 @@ def cmd_info(settings: Settings, key: str, row: str, preview: bool) -> int:
     return 0
 
 
-def info_switch(key: str, command: str, back: str) -> str:
-    """The fzf actions of a preview mode key (the info `key`, esc or q):
-    show the info in the preview window, or bring back the preview `back`
-    restores when it shows the info already; esc and q act as usual then.
-    fzf tells the preview label, and FZF_PREVIEW_LINES while it is shown.
+def print_action(command: str) -> str:
+    """The print key's fzf action: end fzf, running `command` after a
+    PRINT_MARK line in its place."""
+    return fzf_action("become", f"printf '%s\\n' {PRINT_MARK}; {command}")
+
+
+def info_switch(key: str, command: str, back: str, preview: str = "") -> str:
+    """The fzf actions of a preview mode key (the info `key`, esc, q or
+    print): show the info in the preview window, or bring back the preview
+    `back` restores when it shows the info already; esc and q act as usual
+    then. print prints what the preview shows: the info, or the `preview`
+    command's output (the info when there is no preview command). fzf tells
+    the preview label, and FZF_PREVIEW_LINES while it is shown.
     """
     label = os.environ.get("FZF_PREVIEW_LABEL", "")
+    if key == "print":
+        info_shown = label in (INFO_LABEL, INFO_LABEL_HIDDEN)
+        return print_action(command if info_shown or not preview else preview)
     if label == INFO_LABEL:
         return back
     if label == INFO_LABEL_HIDDEN:
@@ -1838,12 +1858,18 @@ class Fgb:
         """
         self.fzf_ver = self.fzf_ver or fzf_version()
         args, env = self.fzf_args()
-        # The info key shows its screen from fzf (execute), which goes on
-        # with the same rows, cursor and selection; the others end fzf
-        expected = [a for a in (*actions, *VIEW_ACTIONS) if a != "info"]
+        if self.fzf_ver < FZF_BECOME_VERSION:
+            wanted = ".".join(map(str, FZF_BECOME_VERSION))
+            LOG.info(f"The print key needs fzf {wanted}; it is not bound")
+            actions = [action for action in actions if action != "print"]
+        # The info key shows the info from fzf, which goes on with the same
+        # rows, cursor and selection, and the print key runs the preview in
+        # fzf's place (info_binds); the others end fzf
+        bound = ("info", "print")
+        expected = [a for a in (*actions, *VIEW_ACTIONS) if a not in bound]
         keys = {self.settings.keys[action]: action for action in expected}
         used = {*keys, *(hint.split(":", 1)[0] for hint in bind_keys(args))}
-        binds = self.info_binds(args, used) if "info" in actions else []
+        binds = self.info_binds(args, used, "print" in actions)
         hints = key_hints(
             [f"{self.settings.keys[action]}:{action}" for action in actions]
             + bind_keys(args)
@@ -1883,6 +1909,10 @@ class Fgb:
                 env=env,
                 check=False,
             )
+            if result.stdout.startswith(f"{PRINT_MARK}\n"):
+                log_command(command, result.returncode, "(the preview, printed)")
+                emit(result.stdout.removeprefix(f"{PRINT_MARK}\n"), end="")
+                return None
             output = ANSI_ESCAPE.sub("", result.stdout)
             log_command(command, result.returncode, output)
             # The query, the --expect key ("" for Enter), the selected rows
@@ -1900,9 +1930,12 @@ class Fgb:
             LOG.info(f"Picked {', '.join(tokens)} with {key or 'enter'}")
             return action, tokens
 
-    def info_binds(self, args: Sequence[str], used: set[str]) -> list[str]:
-        """The --bind options of the info key; `used` are the keys bound
-        already, which esc and q leave alone.
+    def info_binds(
+        self, args: Sequence[str], used: set[str], with_print: bool
+    ) -> list[str]:
+        """The --bind options of the info key, and the print key when
+        `with_print`; `used` are the keys bound already, which esc and q
+        leave alone.
 
         fullscreen: fzf runs the info screen (execute) and goes on. preview:
         the key shows the info in the preview window, which follows the
@@ -1916,9 +1949,14 @@ class Fgb:
             wanted = ".".join(map(str, FZF_INFO_PREVIEW_VERSION))
             LOG.info(f"The info preview needs fzf {wanted}; using fullscreen")
             mode = "fullscreen"
+        print_key = self.settings.keys["print"]
+        preview = option_value(args, "--preview") or ""
+        info = info_command(key, preview=True)
         if mode == "fullscreen":
-            return [f"--bind={key}:{fzf_action('execute', info_command(key))}"]
-        preview = option_value(args, "--preview")
+            binds = [f"--bind={key}:{fzf_action('execute', info_command(key))}"]
+            if with_print:
+                binds.append(f"--bind={print_key}:{print_action(preview or info)}")
+            return binds
         label = option_value(args, "--preview-label") or ""
         if preview:
             back = (
@@ -1928,7 +1966,7 @@ class Fgb:
         else:
             back = "change-preview()+change-preview-label()"
         base = [sys.executable, script_path(), "_info"]
-        base += [f"--show={info_command(key, preview=True)}", f"--back={back}"]
+        base += [f"--show={info}", f"--back={back}", f"--preview-command={preview}"]
 
         def switch(which: str) -> str:
             # fzf fills in the placeholders of the printed actions later
@@ -1936,13 +1974,15 @@ class Fgb:
             return f"transform:{command}"
 
         binds = [f"--bind={key}:{switch('key')}"]
+        if with_print:
+            binds.append(f"--bind={print_key}:{switch('print')}")
         # esc and q need fgb only while the info is shown
         labels = (INFO_LABEL, INFO_LABEL_HIDDEN)
         shown = " || ".join(
             f'[ "$FZF_PREVIEW_LABEL" = {shlex.quote(label)} ]' for label in labels
         )
         for other, otherwise in (("esc", "abort"), ("q", "put(q)")):
-            if other not in used and other != key:
+            if other not in used and other not in (key, print_key):
                 run_switch = switch(other).removeprefix("transform:")
                 binds.append(
                     f"--bind={other}:transform:{shown} && {run_switch} "
@@ -3432,7 +3472,7 @@ def run_hidden(args: argparse.Namespace, config: dict[str, str]) -> int:
     if args.command == "_preview":
         return cmd_preview(args.row)
     if args.switch:
-        print(info_switch(args.switch, args.show, args.back))
+        print(info_switch(args.switch, args.show, args.back, args.preview_command))
         return 0
     in_repository()
     return cmd_info(settings_from(args, config), args.key, args.row, args.preview)

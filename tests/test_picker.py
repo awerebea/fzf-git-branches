@@ -48,7 +48,7 @@ def test_branch_manage_picker(
     rows = fgb.ANSI_ESCAPE.sub("", call["stdin"]).splitlines()
     assert header(stub).split("\n") == [
         "Manage Git Branches (by date): ctrl-d:del, ctrl-alt-d:extended-del, "
-        "ctrl-o:info, alt-n:fork, ctrl-y:accept, ctrl-t:toggle+down",
+        "ctrl-o:info, alt-p:print, alt-n:fork, ctrl-y:accept, ctrl-t:toggle+down",
         "View: alt-s:sort, alt-r:reverse",
         "",
         "BRANCH      AUTHOR      DATE \u25bc",
@@ -78,7 +78,8 @@ def test_worktree_pickers(
         "ctrl-o:info, "
     )
     assert header(stub, 0).split("\n")[3].startswith("BRANCH      WT ")
-    keys = "ctrl-x:del, ctrl-alt-d:extended-del, ctrl-o:info, ctrl-v:verbose, "
+    keys = "ctrl-x:del, ctrl-alt-d:extended-del, ctrl-o:info, alt-p:print, "
+    keys += "ctrl-v:verbose, "
     keys += "alt-n:fork, alt-N:fork-verbose"
     assert header(stub, 1).startswith(f"Add a Git Worktree (by date): {keys}")
     assert " WT " not in header(stub, 1).split("\n")[3]
@@ -259,6 +260,79 @@ def test_info_preview_shows_colored_info(
     assert code == 0
     assert "\033[1;33mmain\033[0m" in out
     assert "back to the list" not in out
+
+
+@pytest.mark.parametrize(
+    ("env", "shown", "printed"),
+    [
+        # Not the info: the preview's own command, or the info without one
+        ({}, "info {1}", "graph {1}"),
+        ({"FZF_PREVIEW_LABEL": " Info "}, "info {1}", "info {1}"),
+        ({"FZF_PREVIEW_LABEL": " Info  "}, "info {1}", "info {1}"),
+    ],
+)
+def test_print_switch(
+    env: dict[str, str],
+    shown: str,
+    printed: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("FZF_PREVIEW_LABEL", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    args = ["_info", "--switch=print", f"--show={shown}", "--back=back"]
+    out = run(capfd, *args, "--preview-command=graph {1}")[1]
+    assert out == f"become(printf '%s\\n' @@fgb-print@@; {printed})\n"
+    # Without a preview command, the info is printed
+    out = run(capfd, *args, "--preview-command=")[1]
+    assert out == f"become(printf '%s\\n' @@fgb-print@@; {shown})\n"
+
+
+def test_print_key_binds(
+    plain: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(plain)
+    run(capfd, "branch", "manage")
+    bound = binds(stub.calls()[0]["args"])
+    assert bound["alt-p"].startswith("transform:")
+    assert "--switch=print" in bound["alt-p"]
+    assert "alt-p" not in next(
+        arg for arg in stub.calls()[0]["args"] if arg.startswith("--expect=")
+    )
+    # fullscreen: the preview's command, filled in by fzf when it runs
+    monkeypatch.setenv("FGB_BINDKEY_PRINT", "ctrl-p")
+    run(capfd, "branch", "manage", "-i", "fullscreen")
+    action = binds(stub.calls()[1]["args"])["ctrl-p"]
+    assert action.startswith("become(printf '%s\\n' @@fgb-print@@; ")
+    assert action.endswith(" _preview {1})")
+    # fzf without become: no print key, and none listed
+    monkeypatch.setenv("FGB_STUB_VERSION", "0.37.0")
+    err = run(capfd, "-L", "info", "branch", "manage")[2]
+    assert "The print key needs fzf 0.38.0; it is not bound" in err
+    args = stub.calls()[2]["args"]
+    assert "ctrl-p" not in binds(args)
+    assert "ctrl-p:print" not in args[args.index("--header") + 1]
+
+
+def test_print_key_prints_the_preview(
+    plain: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # fzf became the preview's command: its output, after the mark line, is
+    # printed and fgb quits
+    monkeypatch.chdir(plain)
+    stub.respond("@@fgb-print@@\n\033[33m* abc\033[0m base\n")
+    assert run(capfd, "branch", "manage") == (0, "* abc base\n", "")
+    assert len(stub.calls()) == 1
+    stub.respond("@@fgb-print@@\n\033[33m* abc\033[0m base\n")
+    out = run(capfd, "--color=always", "branch", "manage")[1]
+    assert out == "\033[33m* abc\033[0m base\n"
 
 
 def test_fzf_opts_replace_the_defaults(

@@ -201,6 +201,7 @@ In the picker (change the action keys with the `FGB_BINDKEY_*` settings):
 | `ctrl-d`       | `FGB_BINDKEY_DEL`                | Delete the selected branches or worktrees                           |
 | `ctrl-alt-d`   | `FGB_BINDKEY_EXTEND_DEL`         | Extended delete (see below)                                         |
 | `ctrl-o`       | `FGB_BINDKEY_INFO`               | Show branch information (see below); `ctrl-o`, `esc` or `q` hides it |
+| `alt-p`        | `FGB_BINDKEY_PRINT`              | Print what the preview window shows and quit (see below)            |
 | `ctrl-v`       | `FGB_BINDKEY_VERBOSE`            | Ask for the new worktree's path even with `--confirm`               |
 | `alt-n`        | `FGB_BINDKEY_NEW_BRANCH`         | Fork the branch; in `worktree` commands also add a worktree for it  |
 | `alt-N`        | `FGB_BINDKEY_NEW_BRANCH_VERBOSE` | Fork and add a worktree, always asking for its path                 |
@@ -318,6 +319,16 @@ row under the cursor are kept.
 With your own `FGB_FZF_OPTS`, `preview` brings back your `--preview` and
 `--preview-label`, or empties and hides the preview if you have none. `esc`
 and `q` are left alone when one of your `--bind` options uses them.
+
+`alt-p` (the print key) quits the picker and prints what the preview window
+shows for the row under the cursor to stdout: the branch information while it
+is in the preview, the commit graph otherwise (or the output of your own
+`--preview`; the information when there is none). It works in both modes; in
+`fullscreen` the preview shows the graph, so that is what is printed. Colors
+follow `-C/--color`, so `fgb branch manage > file` saves plain text. Needs fzf
+0.38 or newer, which runs the preview's command in fzf's place (`become`);
+with an older fzf the key is not bound.
+
 ## Configuration
 
 Settings come from the command line, the environment, and the config file
@@ -341,6 +352,7 @@ keys are reported as warnings.
 | `FGB_BINDKEY_DEL`                |        | `ctrl-d`                 |
 | `FGB_BINDKEY_EXTEND_DEL`         |        | `ctrl-alt-d`             |
 | `FGB_BINDKEY_INFO`               |        | `ctrl-o`                 |
+| `FGB_BINDKEY_PRINT`              |        | `alt-p`                  |
 | `FGB_BINDKEY_VERBOSE`            |        | `ctrl-v`                 |
 | `FGB_BINDKEY_NEW_BRANCH`         |        | `alt-n`                  |
 | `FGB_BINDKEY_NEW_BRANCH_VERBOSE` |        | `alt-N`                  |
