@@ -213,6 +213,13 @@ Extended delete: deleting a worktree offers to delete its branch (as plain
 delete does), deleting a local branch also offers its upstream remote branch,
 and deleting a remote branch also offers the local branch tracking it.
 
+A fork (`alt-n`, `alt-N`) has no upstream, even forked from a remote branch:
+git would otherwise make `origin/develop` the upstream of a fork of it, and
+extended delete would offer `develop`. Set one when you push it
+(`git push -u origin HEAD`). For branches made outside fgb, git's
+`branch.autoSetupMerge=simple` sets an upstream only when the names match.
+Deleting a remote branch always asks, even with `-f`.
+
 `enter`, `ctrl-y` and `ctrl-t` come from the default fzf options and change
 with `FGB_FZF_OPTS`.
 

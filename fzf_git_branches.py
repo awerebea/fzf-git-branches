@@ -2229,10 +2229,13 @@ class Fgb:
             raise AppError("empty branch name, aborting")
         if git("check-ref-format", "--branch", new).returncode != 0:
             raise AppError(f"not a valid branch name: `{new}'")
+        # No upstream: forked from origin/develop, git would make that its
+        # upstream, and extended delete would then offer develop. An upstream
+        # set later (git push -u) is then always one chosen on purpose
         if for_worktree:
-            code = git_show("branch", new, name)
+            code = git_show("branch", "--no-track", new, name)
         else:
-            command = ["git", "switch", "-c", new, name]
+            command = ["git", "switch", "--no-track", "-c", new, name]
             log_command(command)
             sys.stdout.flush()
             code = subprocess.run(

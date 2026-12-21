@@ -378,6 +378,36 @@ def test_extended_delete_remote_then_local(
     assert not git("branch", "--list", "stale", cwd=tmp_path / "remote.git")
 
 
+def test_fork_has_no_upstream(
+    clone: Path,
+    tmp_path: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Forked from origin/linked, git would make that the fork's upstream, and
+    # extended delete would then offer to delete linked from origin
+    monkeypatch.chdir(clone)
+    stub.pick("(origin/linked)", key="alt-n")
+    stub.type("feat")
+    assert run(capfd, "branch", "manage", "-r")[0] == 0
+    stub.pick("(origin/orphan)", key="alt-n")
+    stub.type("feat2")
+    assert run(capfd, "worktree", "add", "-r", "-c")[0] == 0
+    upstream = "--format=%(upstream)"
+    assert git("for-each-ref", upstream, "refs/heads/feat", cwd=clone) == ""
+    assert git("for-each-ref", upstream, "refs/heads/feat2", cwd=clone) == ""
+    worktrees = git("worktree", "list", "--porcelain", cwd=clone)
+    assert "branch refs/heads/feat2" in worktrees
+    git("switch", "-q", "main", cwd=clone)
+    stub.pick("[feat]", key="ctrl-alt-d")
+    answer(monkeypatch, "yyy")
+    out = run(capfd, "branch", "manage")[1]
+    assert "from remote" not in out
+    assert not branch_exists(clone, "feat")
+    assert git("branch", "--list", "linked", cwd=tmp_path / "remote.git")
+
+
 def test_remote_delete_declined(
     clone: Path,
     tmp_path: Path,
