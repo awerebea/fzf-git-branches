@@ -17,6 +17,7 @@ import locale
 import logging
 import os
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -44,12 +45,13 @@ PROG = Path(sys.argv[0]).name
 # Short and long options that take a value. Used to enforce GNU rules that
 # argparse does not: `-s=x` is rejected, and a value that starts with `-`
 # (`-s -committerdate`) is taken as the value, as getopt does.
-SHORT_VALUE_OPTS = "sdupCL"
+SHORT_VALUE_OPTS = "sdupiCL"
 LONG_VALUE_OPTS = (
     "--sort",
     "--date-format",
     "--author-format",
     "--wt-path-display",
+    "--info-mode",
     "--color",
     "--log-level",
     "--config",
@@ -76,6 +78,7 @@ ENV_WT_BASE_PATH_REGULAR = "FGB_WT_BASE_PATH_REGULAR"
 ENV_FZF_OPTS = "FGB_FZF_OPTS"
 ENV_COLOR = "FGB_COLOR"
 ENV_KEEP_SUBDIR = "FGB_KEEP_SUBDIR"
+ENV_INFO_MODE = "FGB_INFO_MODE"
 ENV_LOG_LEVEL = "FGB_LOG_LEVEL"
 DEFAULT_SORT_ORDER = "-committerdate"
 DEFAULT_DATE_FORMAT = "committerdate:relative"
@@ -104,6 +107,7 @@ CONFIG_KEYS = {
     ENV_FZF_OPTS,
     ENV_COLOR,
     ENV_KEEP_SUBDIR,
+    ENV_INFO_MODE,
     ENV_LOG_LEVEL,
     *(setting for setting, _ in PICKER_KEYS.values()),
 }
@@ -119,6 +123,19 @@ WT_PATH_MODES = (
     "absolute-gitdir",
     "tilde-gitdir",
 )
+# Where the info key shows a branch: in fzf's preview window, following the
+# cursor, or on the whole screen until a key; the first one is the default
+INFO_MODES = ("preview", "fullscreen")
+# The preview label while the preview shows the info, by which the preview
+# mode tells what it shows ($FZF_PREVIEW_LABEL appeared in fzf 0.49): with
+# a second trailing space when the preview was hidden before, so that it is
+# hidden again when the info closes
+INFO_LABEL = " Info "
+INFO_LABEL_HIDDEN = " Info  "
+FZF_INFO_PREVIEW_VERSION = (0, 49, 0)
+# fzf placeholders ({}, {1}, {+f}, {q}); escaped as \{...} in the actions a
+# transform prints, so that fzf fills them in when it runs those actions
+FZF_PLACEHOLDER = re.compile(r"\{[^{}\s]*\}")
 # --color: auto colors a stream only when it is a terminal and NO_COLOR is
 # unset, always colors it even when piped, never colors anything
 COLOR_MODES = ("auto", "always", "never")
@@ -310,6 +327,8 @@ Configuration:
   FGB_FZF_OPTS                     fzf display options (replace the defaults)
   FGB_COLOR                        auto, always or never (auto)
   FGB_KEEP_SUBDIR                  keep the subdirectory, true or false (false)
+  FGB_INFO_MODE                    info key display, preview or fullscreen
+                                   (preview)
   FGB_LOG_LEVEL                    error, warning, notice, info, debug (notice)
 
 Shell integration (the `fgb` function, which can change directory):
@@ -333,7 +352,7 @@ Picker keys (change them with FGB_BINDKEY_*):
 PICKER_KEY_HELP = {
     "del": "delete the selected branches or worktrees",
     "extended-del": "delete, and also the linked local or remote branch",
-    "info": "show branch information",
+    "info": "show branch information, until this key, esc or q",
     "verbose": "ask for the worktree path even with --confirm",
     "fork": "fork the branch under the cursor (and add a worktree for it)",
     "fork-verbose": "fork and always ask for the worktree path",
@@ -383,6 +402,12 @@ KEEP_SUBDIR_HELP = (
     "land in the same path relative to its root, or the nearest parent that "
     f"exists there (env: {ENV_KEEP_SUBDIR}, default: false)"
 )
+INFO_MODE_HELP = (
+    "where the info key shows the branch: preview (in fzf's preview window, "
+    "following the cursor, until the key, esc or q; needs fzf 0.49) or "
+    "fullscreen (on the whole screen until the key, esc or q) "
+    f"(env: {ENV_INFO_MODE}, default: preview)"
+)
 SHOW_CONFIG_HELP = (
     "show the settings this command would use, where each one comes from, "
     "and what they resolve to, instead of running it"
@@ -398,6 +423,7 @@ def option_parents() -> dict[str, argparse.ArgumentParser]:
             "listing",
             "wt_path",
             "subdir",
+            "info",
             "scope",
             "force",
             "confirm",
@@ -474,6 +500,13 @@ def option_parents() -> dict[str, argparse.ArgumentParser]:
         const="false",
         help="land in the worktree root",
     )
+    parents["info"].add_argument(
+        "-i",
+        "--info-mode",
+        metavar="MODE",
+        choices=INFO_MODES,
+        help=INFO_MODE_HELP,
+    )
     parents["scope"].add_argument(
         "-r",
         "--remotes",
@@ -525,7 +558,7 @@ COMMAND_TABLE = {
     "branch list": ("List branches in a Git repository and exit", ("listing", "scope")),
     "branch manage": (
         "Switch to existing branches in the Git repository or delete them",
-        ("listing", "scope", "force", "query"),
+        ("listing", "scope", "info", "force", "query"),
     ),
     "worktree": ("Manage worktrees in a Git repository (bare and regular)", ()),
     "worktree list": (
@@ -534,21 +567,21 @@ COMMAND_TABLE = {
     ),
     "worktree manage": (
         "Switch to existing worktrees in the Git repository or delete them",
-        ("listing", "wt_path", "subdir", "force", "query"),
+        ("listing", "wt_path", "subdir", "info", "force", "query"),
     ),
     "worktree add": (
         "Add a new worktree based on a selected Git branch",
-        ("listing", "wt_path", "subdir", "scope", "confirm", "force", "query"),
+        ("listing", "wt_path", "subdir", "info", "scope", "confirm", "force", "query"),
     ),
     "worktree total": (
         "Full worktree control: add a new one, switch to or delete worktrees, "
         "optionally with their branches",
-        ("listing", "wt_path", "subdir", "scope", "confirm", "force", "query"),
+        ("listing", "wt_path", "subdir", "info", "scope", "confirm", "force", "query"),
     ),
     "config": (
         "Show the settings in effect, where each one comes from, and what they "
         "resolve to in this repository",
-        ("listing", "wt_path", "subdir"),
+        ("listing", "wt_path", "subdir", "info"),
     ),
     "init": ("Print the shell integration (the fgb function) for a shell", ()),
     "completion": ("Print the completion script for a shell", ()),
@@ -633,6 +666,16 @@ def build_parser(
     )
     preview.add_argument("row")
     leaves["_preview"] = preview
+    # Hidden: the info screen the picker's info key opens
+    info = commands.add_parser("_info", parents=[parents["common"]], allow_abbrev=False)
+    info.add_argument("--key", default=PICKER_KEYS["info"][1])
+    info.add_argument("--preview", action="store_true")
+    # The preview mode's keys: print the fzf actions that switch the preview
+    info.add_argument("--switch", choices=("key", "esc", "q"))
+    info.add_argument("--show", default="")
+    info.add_argument("--back", default="")
+    info.add_argument("row", nargs="?", default="")
+    leaves["_info"] = info
     return parser, leaves
 
 
@@ -826,6 +869,7 @@ class Settings:
     )
     fzf_opts: str = ""
     keep_subdir: bool = False
+    info_mode: str = INFO_MODES[0]
     force: bool = False
     confirmed: bool = False
     branch_type: str = "local"
@@ -866,6 +910,9 @@ def settings_from(args: argparse.Namespace, config: dict[str, str]) -> Settings:
         },
         fzf_opts=resolve(None, ENV_FZF_OPTS, config),
         keep_subdir=flag(getattr(args, "keep_subdir", None), ENV_KEEP_SUBDIR, config),
+        info_mode=choice(
+            getattr(args, "info_mode", None), ENV_INFO_MODE, config, INFO_MODES
+        ),
         force=getattr(args, "force", False),
         confirmed=getattr(args, "confirm", False),
         branch_type="all" if everything else "remote" if remotes else "local",
@@ -995,6 +1042,89 @@ def stdin_is_tty() -> bool:
         return os.isatty(sys.stdin.fileno())
     except (OSError, ValueError, AttributeError):
         return False
+
+
+# Seconds to wait for the rest of an escape sequence, such as an arrow key
+ESCAPE_DRAIN = 0.05
+
+
+def key_char(key: str) -> str:
+    """The character an fzf key name such as ctrl-o or ? sends; "" for the
+    other keys (alt and function keys send escape sequences)."""
+    match = re.fullmatch(r"ctrl-([a-z])", key)
+    if match:
+        return chr(ord(match.group(1)) & 0x1F)
+    return key if len(key) == 1 else ""
+
+
+def wait_to_close(key: str) -> None:
+    """Wait for `key`, Esc or q on the terminal; at once without one.
+
+    Any escape sequence (an arrow or alt key) counts as Esc, and ctrl-c
+    closes too: ISIG is turned off, so that it does not interrupt fzf and
+    the program that started it, and IEXTEN, so that ctrl-o and ctrl-v
+    reach the program.
+    """
+    if not stdin_is_tty():
+        return
+    closing = {"\x1b", "\x03", "q", "Q", key_char(key)} - {""}
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        mode = termios.tcgetattr(fd)
+        mode[3] &= ~(termios.IEXTEN | termios.ISIG)
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
+        while True:
+            char = os.read(fd, 1).decode(errors="replace")
+            if char == "\x1b":
+                while select.select([fd], [], [], ESCAPE_DRAIN)[0]:
+                    os.read(fd, 16)
+            if not char or char in closing:
+                return
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+def cmd_info(settings: Settings, key: str, row: str, preview: bool) -> int:
+    """The info key's screen: the row's branch, until `key`, Esc or q; in
+    fzf's preview window (`preview`) only the branch."""
+    if len(row) < len("[]"):  # no row under the cursor
+        return 0
+    app = Fgb(settings, None)
+    app.load_worktrees()
+    _, name = parse_row(row)
+    app.print_branch_info(name)
+    if preview:
+        return 0
+    emit(f"\n{paint(f'{key}, esc, q: back to the list', COLOR_DIM)}", end="")
+    with contextlib.suppress(KeyboardInterrupt):
+        wait_to_close(key)
+    emit()
+    return 0
+
+
+def info_switch(key: str, command: str, back: str) -> str:
+    """The fzf actions of a preview mode key (the info `key`, esc or q):
+    show the info in the preview window, or bring back the preview `back`
+    restores when it shows the info already; esc and q act as usual then.
+    fzf tells the preview label, and FZF_PREVIEW_LINES while it is shown.
+    """
+    label = os.environ.get("FZF_PREVIEW_LABEL", "")
+    if label == INFO_LABEL:
+        return back
+    if label == INFO_LABEL_HIDDEN:
+        return f"{back}+hide-preview"
+    if key != "key":
+        return {"esc": "abort", "q": "put(q)"}[key]
+    shown = os.environ.get("FZF_PREVIEW_LINES", "")
+    new_label = INFO_LABEL if shown else INFO_LABEL_HIDDEN
+    # The label after show-preview: fzf draws a window it creates hidden
+    # with the label it had then
+    return (
+        f"{fzf_action('change-preview', command)}+show-preview+"
+        f"{fzf_action('change-preview-label', new_label)}"
+    )
 
 
 def confirm(prompt: str) -> bool:
@@ -1190,6 +1320,44 @@ def preview_command() -> str:
     if COLOR.mode == "never":
         command += ["--color=never"]
     return f"{shlex.join([*command, '_preview'])} {{1}}"
+
+
+def info_command(key: str, preview: bool = False) -> str:
+    """The picker's info screen: this program itself, quoted for sh. The
+    preview is a pipe: its colors follow the picker's, not the pipe."""
+    command = [sys.executable, script_path()]
+    if preview:
+        command += [f"--color={'always' if colors_on() else 'never'}"]
+    elif COLOR.mode == "never":
+        command += ["--color=never"]
+    command += ["_info", f"--key={key}", *(["--preview"] if preview else [])]
+    return f"{shlex.join(command)} {{1}}"
+
+
+def option_value(args: Sequence[str], name: str) -> str | None:
+    """The last value of an fzf option (`--name value` or `--name=value`)."""
+    value = None
+    for i, arg in enumerate(args):
+        if arg.startswith(f"{name}="):
+            value = arg.removeprefix(f"{name}=")
+        elif arg == name and i + 1 < len(args):
+            value = args[i + 1]
+    return value
+
+
+def escape_placeholders(command: str) -> str:
+    """`command` with its fzf placeholders escaped, for a transform to
+    print (fzf fills them in when it runs the printed action)."""
+    return FZF_PLACEHOLDER.sub(lambda match: f"\\{match.group()}", command)
+
+
+def fzf_action(name: str, command: str) -> str:
+    """An fzf action with an argument, such as execute(...), in the first
+    pair of delimiters the command does not contain."""
+    for opening, closing in ("()", "[]", "{}", "<>", "~~", "!!", "@@", "##"):
+        if closing not in command:
+            return f"{name}{opening}{command}{closing}"
+    raise AppError(f"cannot pass this command to fzf: {command}")
 
 
 def default_fzf_args() -> list[str]:
@@ -1670,8 +1838,12 @@ class Fgb:
         """
         self.fzf_ver = self.fzf_ver or fzf_version()
         args, env = self.fzf_args()
-        expected = (*actions, *VIEW_ACTIONS)
+        # The info key shows its screen from fzf (execute), which goes on
+        # with the same rows, cursor and selection; the others end fzf
+        expected = [a for a in (*actions, *VIEW_ACTIONS) if a != "info"]
         keys = {self.settings.keys[action]: action for action in expected}
+        used = {*keys, *(hint.split(":", 1)[0] for hint in bind_keys(args))}
+        binds = self.info_binds(args, used) if "info" in actions else []
         hints = key_hints(
             [f"{self.settings.keys[action]}:{action}" for action in actions]
             + bind_keys(args)
@@ -1692,6 +1864,7 @@ class Fgb:
                 "--reverse",
                 *(["--no-color"] if COLOR.mode == "never" else color),
                 *args,
+                *binds,
                 "--print-query",
                 f"--expect={','.join(keys)}",
                 "--header",
@@ -1726,6 +1899,56 @@ class Fgb:
             tokens = [line.split(" ", 1)[0] for line in selected]
             LOG.info(f"Picked {', '.join(tokens)} with {key or 'enter'}")
             return action, tokens
+
+    def info_binds(self, args: Sequence[str], used: set[str]) -> list[str]:
+        """The --bind options of the info key; `used` are the keys bound
+        already, which esc and q leave alone.
+
+        fullscreen: fzf runs the info screen (execute) and goes on. preview:
+        the key shows the info in the preview window, which follows the
+        cursor, and the key, esc or q bring back the preview there was (see
+        info_switch). The commands are plain enough for any shell fzf may
+        run them with: sh, or the user's $SHELL with FGB_FZF_OPTS.
+        """
+        key = self.settings.keys["info"]
+        mode = self.settings.info_mode
+        if mode == "preview" and self.fzf_ver < FZF_INFO_PREVIEW_VERSION:
+            wanted = ".".join(map(str, FZF_INFO_PREVIEW_VERSION))
+            LOG.info(f"The info preview needs fzf {wanted}; using fullscreen")
+            mode = "fullscreen"
+        if mode == "fullscreen":
+            return [f"--bind={key}:{fzf_action('execute', info_command(key))}"]
+        preview = option_value(args, "--preview")
+        label = option_value(args, "--preview-label") or ""
+        if preview:
+            back = (
+                f"{fzf_action('change-preview', preview)}+"
+                f"{fzf_action('change-preview-label', label)}"
+            )
+        else:
+            back = "change-preview()+change-preview-label()"
+        base = [sys.executable, script_path(), "_info"]
+        base += [f"--show={info_command(key, preview=True)}", f"--back={back}"]
+
+        def switch(which: str) -> str:
+            # fzf fills in the placeholders of the printed actions later
+            command = escape_placeholders(shlex.join([*base, f"--switch={which}"]))
+            return f"transform:{command}"
+
+        binds = [f"--bind={key}:{switch('key')}"]
+        # esc and q need fgb only while the info is shown
+        labels = (INFO_LABEL, INFO_LABEL_HIDDEN)
+        shown = " || ".join(
+            f'[ "$FZF_PREVIEW_LABEL" = {shlex.quote(label)} ]' for label in labels
+        )
+        for other, otherwise in (("esc", "abort"), ("q", "put(q)")):
+            if other not in used and other != key:
+                run_switch = switch(other).removeprefix("transform:")
+                binds.append(
+                    f"--bind={other}:transform:{shown} && {run_switch} "
+                    f"|| echo {shlex.quote(otherwise)}"
+                )
+        return binds
 
     def prompt_text(self, message: str, initial: str) -> str | None:
         """Edit a line that starts as `initial`; None when cancelled.
@@ -2365,8 +2588,6 @@ class Fgb:
             return delete(tokens)
         token = tokens[-1]
         kind, name = parse_row(token)
-        if action == "info":
-            return self.print_branch_info(name)
         if action in ("verbose", "fork-verbose"):
             self.confirmed = False
         if action in ("fork", "fork-verbose"):
@@ -2869,12 +3090,14 @@ SETTING_OPTIONS: dict[str, tuple[str, str, str]] = {
     ENV_FZF_OPTS: ("", "", ""),
     ENV_COLOR: ("color", "-C", COLOR_MODES[0]),
     ENV_KEEP_SUBDIR: ("keep_subdir", "-k", "false"),
+    ENV_INFO_MODE: ("info_mode", "-i", INFO_MODES[0]),
     ENV_LOG_LEVEL: ("log_level", "-L", DEFAULT_LOG_LEVEL),
 }
 # Settings with a fixed set of values
 SETTING_CHOICES = {
     ENV_WT_PATH_DISPLAY: WT_PATH_MODES,
     ENV_COLOR: COLOR_MODES,
+    ENV_INFO_MODE: INFO_MODES,
     ENV_LOG_LEVEL: tuple(LOG_LEVELS),
 }
 BOOLEAN_SETTINGS = {ENV_KEEP_SUBDIR: "--no-keep-subdir"}
@@ -3204,6 +3427,17 @@ def read_config(args: argparse.Namespace, report: bool) -> ConfigSource:
     return config
 
 
+def run_hidden(args: argparse.Namespace, config: dict[str, str]) -> int:
+    """The commands fzf runs: the preview and the info screen."""
+    if args.command == "_preview":
+        return cmd_preview(args.row)
+    if args.switch:
+        print(info_switch(args.switch, args.show, args.back))
+        return 0
+    in_repository()
+    return cmd_info(settings_from(args, config), args.key, args.row, args.preview)
+
+
 def run(args: argparse.Namespace, query: str) -> int:
     command = args.command
     if command == "config" or getattr(args, "show_config", False):
@@ -3214,8 +3448,8 @@ def run(args: argparse.Namespace, query: str) -> int:
         return 0
     source = read_config(args, report=False)
     config = source.values
-    if command == "_preview":
-        return cmd_preview(args.row)
+    if command in ("_preview", "_info"):
+        return run_hidden(args, config)
     if LOG.isEnabledFor(logging.INFO):
         LOG.info(f"Config file: {source.describe(getattr(args, 'config', None))}")
         for setting in SETTING_OPTIONS:

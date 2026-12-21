@@ -146,10 +146,7 @@ def test_ascii_marks_and_custom_keys(
     monkeypatch.setenv("FGB_BINDKEY_REVERSE", "ctrl-r")
     stub.pick(key="ctrl-s")
     run(capfd, "branch", "manage")
-    assert (
-        "--expect=ctrl-d,ctrl-alt-d,ctrl-o,alt-n,ctrl-s,ctrl-r"
-        in (stub.calls()[0]["args"])
-    )
+    assert "--expect=ctrl-d,ctrl-alt-d,alt-n,ctrl-s,ctrl-r" in (stub.calls()[0]["args"])
     assert header(stub, 0)[1] == "View: ctrl-s:sort, ctrl-r:reverse"
     assert header(stub, 0)[3].endswith("DATE v")
     assert header(stub, 1)[3].startswith("BRANCH ^ ")

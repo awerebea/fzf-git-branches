@@ -43,7 +43,7 @@ def test_branch_manage_picker(
     ]
     assert "--multi" in args
     assert "--print-query" in args
-    assert "--expect=ctrl-d,ctrl-alt-d,ctrl-o,alt-n,alt-s,alt-r" in args
+    assert "--expect=ctrl-d,ctrl-alt-d,alt-n,alt-s,alt-r" in args
     assert "--query=ma" in args
     rows = fgb.ANSI_ESCAPE.sub("", call["stdin"]).splitlines()
     assert header(stub).split("\n") == [
@@ -84,7 +84,7 @@ def test_worktree_pickers(
     assert " WT " not in header(stub, 1).split("\n")[3]
     assert header(stub, 2).startswith(f"Manage Git Worktrees (total, by date): {keys}")
     assert (
-        "--expect=ctrl-x,ctrl-alt-d,ctrl-o,ctrl-v,alt-n,alt-N,alt-s,alt-r"
+        "--expect=ctrl-x,ctrl-alt-d,ctrl-v,alt-n,alt-N,alt-s,alt-r"
         in stub.calls()[1]["args"]
     )
     # manage lists worktrees only; add lists branches without one
@@ -115,6 +115,150 @@ def test_header_colors(
     for args in plain_calls:
         assert "\033" not in args[args.index("--header") + 1]
         assert "--color=header:-1" not in args
+
+
+def binds(args: list[str]) -> dict[str, str]:
+    """The --bind options of fzf arguments, by key."""
+    found = {}
+    for arg in args:
+        if arg.startswith("--bind="):
+            key, _, action = arg.removeprefix("--bind=").partition(":")
+            found[key] = action
+    return found
+
+
+def test_info_preview_mode(
+    plain: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(plain)
+    run(capfd, "branch", "manage")
+    bound = binds(stub.calls()[0]["args"])
+    # The info key asks fgb which actions switch the preview; the
+    # placeholders are escaped, for fzf to fill in when it runs those
+    assert bound["ctrl-o"].startswith("transform:")
+    assert " _info " in bound["ctrl-o"]
+    assert "--switch=key" in bound["ctrl-o"]
+    assert " _preview \\{1}" in bound["ctrl-o"]
+    assert "{1}" not in bound["ctrl-o"].replace("\\{1}", "")
+    # esc and q call fgb only while the info is shown
+    assert bound["esc"].startswith("transform:[ \"$FZF_PREVIEW_LABEL\" = ' Info ' ]")
+    assert bound["esc"].endswith("|| echo abort")
+    assert bound["q"].endswith("|| echo 'put(q)'")
+
+
+def test_info_preview_keys_leave_bound_keys(
+    plain: Path,
+    stub: Stub,
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    (isolated / ".config").mkdir()
+    (isolated / ".config" / "fgbrc").write_text("FGB_FZF_OPTS=--bind=q:abort\n")
+    monkeypatch.chdir(plain)
+    monkeypatch.setenv("FGB_BINDKEY_INFO", "esc")
+    run(capfd, "branch", "manage")
+    bound = binds(stub.calls()[0]["args"])
+    assert bound["q"] == "abort"
+    assert "--switch=key" in bound["esc"]
+
+
+def test_info_preview_needs_fzf_049(
+    plain: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(plain)
+    monkeypatch.setenv("FGB_STUB_VERSION", "0.48.1")
+    err = run(capfd, "-L", "info", "branch", "manage")[2]
+    assert "The info preview needs fzf 0.49.0; using fullscreen" in err
+    bound = binds(stub.calls()[0]["args"])
+    assert bound["ctrl-o"].startswith("execute(")
+    assert "esc" not in bound
+
+
+@pytest.mark.parametrize(
+    ("which", "env", "actions"),
+    [
+        # The info is not shown: show it, with the label that tells whether
+        # the preview was shown before
+        (
+            "key",
+            {"FZF_PREVIEW_LINES": "20"},
+            "change-preview(info {1})+show-preview+change-preview-label( Info )",
+        ),
+        (
+            "key",
+            {},
+            "change-preview(info {1})+show-preview+change-preview-label( Info  )",
+        ),
+        ("esc", {}, "abort"),
+        ("q", {"FZF_PREVIEW_LABEL": " Log "}, "put(q)"),
+        # The info is shown: bring back the preview, hidden again if it was
+        ("key", {"FZF_PREVIEW_LABEL": " Info "}, "back"),
+        ("esc", {"FZF_PREVIEW_LABEL": " Info "}, "back"),
+        ("q", {"FZF_PREVIEW_LABEL": " Info  "}, "back+hide-preview"),
+    ],
+)
+def test_info_switch(
+    which: str,
+    env: dict[str, str],
+    actions: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    for name in ("FZF_PREVIEW_LINES", "FZF_PREVIEW_LABEL"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    args = ["_info", f"--switch={which}", "--show=info {1}", "--back=back"]
+    assert run(capfd, *args) == (0, f"{actions}\n", "")
+
+
+def test_info_preview_restores_the_preview(
+    plain: Path,
+    stub: Stub,
+    isolated: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # The back actions bring back the user's preview and its label
+    (isolated / ".config").mkdir()
+    (isolated / ".config" / "fgbrc").write_text(
+        "FGB_FZF_OPTS=--preview 'cat {}' --preview-label=' Log '\n"
+    )
+    monkeypatch.chdir(plain)
+    run(capfd, "branch", "manage")
+    bound = binds(stub.calls()[0]["args"])
+    assert (
+        "'--back=change-preview(cat \\{})+change-preview-label( Log )'"
+        in (bound["ctrl-o"])
+    )
+    # Without a preview of its own, the preview is emptied
+    (isolated / ".config" / "fgbrc").write_text("FGB_FZF_OPTS=--ansi\n")
+    run(capfd, "branch", "manage")
+    assert (
+        "--back=change-preview()+change-preview-label()"
+        in (binds(stub.calls()[1]["args"])["ctrl-o"])
+    )
+
+
+def test_info_preview_shows_colored_info(
+    plain: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(plain)
+    # The preview is a pipe: its colors are passed on as --color
+    assert " --color=always _info --key=ctrl-o --preview {1}" in fgb.info_command(
+        "ctrl-o", preview=True
+    )
+    code, out, _ = run(capfd, "--color=always", "_info", "--preview", "[main]")
+    assert code == 0
+    assert "\033[1;33mmain\033[0m" in out
+    assert "back to the list" not in out
 
 
 def test_fzf_opts_replace_the_defaults(
@@ -399,10 +543,45 @@ def test_info_action(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(plain)
-    stub.pick("[main]", key="ctrl-o")
-    out = run(capfd, "branch", "manage")[1]
+    # fzf runs the info screen itself and goes on, so it is not an --expect key
+    run(capfd, "branch", "manage", "-i", "fullscreen")
+    args = stub.calls()[0]["args"]
+    bind = next(arg for arg in args if arg.startswith("--bind=ctrl-o:execute("))
+    assert bind.endswith(" _info --key=ctrl-o {1})")
+    assert "ctrl-o" not in next(arg for arg in args if arg.startswith("--expect="))
+    # Without a terminal to wait on, the screen shows and closes at once
+    code, out, _ = run(capfd, "_info", "--key=ctrl-o", "[main]")
+    assert code == 0
     assert out.startswith("branch        : main\n")
     assert "message       : add base" in out
+    assert out.endswith("ctrl-o, esc, q: back to the list\n")
+    # No row under the cursor (nothing matches the query): nothing to show
+    assert run(capfd, "_info", "--key=ctrl-o", "") == (0, "", "")
+
+
+@pytest.mark.parametrize(
+    ("key", "char"),
+    [("ctrl-o", "\x0f"), ("ctrl-v", "\x16"), ("?", "?"), ("alt-i", ""), ("f1", "")],
+)
+def test_info_key_chars(key: str, char: str) -> None:
+    assert fgb.key_char(key) == char
+
+
+def test_info_key_follows_the_setting(
+    plain: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(plain)
+    monkeypatch.setenv("FGB_BINDKEY_INFO", "alt-i")
+    monkeypatch.setenv("FGB_INFO_MODE", "fullscreen")
+    for call, command in enumerate(("manage", "add", "total")):
+        run(capfd, "worktree", command)
+        args = stub.calls()[call]["args"]
+        assert any(arg.startswith("--bind=alt-i:execute(") for arg in args)
+        header = fgb.ANSI_ESCAPE.sub("", args[args.index("--header") + 1])
+        assert "alt-i:info" in header
 
 
 def test_fork_branch(

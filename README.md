@@ -163,6 +163,7 @@ Every command has `-h/--help`, `--version` and `--show-config` (see
 | `-u, --author-format FORMAT` | all list/picker commands    | Author column format                                            |
 | `-p, --wt-path-display MODE` | `worktree *`                | How worktree paths are shown (see below)                        |
 | `-k, --keep-subdir`          | `worktree manage/add/total` | Keep the current subdirectory (see below); `--no-keep-subdir` turns it off |
+| `-i, --info-mode MODE`       | `branch manage`, `worktree manage/add/total` | Where the info key shows a branch: `preview` (default) or `fullscreen` (see below) |
 | `-r, --remotes`              | `branch *`, `worktree add/total` | Remote branches only (default: local only)                 |
 | `-a, --all`                  | `branch *`, `worktree add/total` | Local and remote branches                                  |
 | `-c, --confirm`              | `worktree add/total`        | No path prompt: new worktrees go to `<base path>/<branch>`      |
@@ -199,7 +200,7 @@ In the picker (change the action keys with the `FGB_BINDKEY_*` settings):
 | `ctrl-t`       |                                  | Toggle the selection                                                |
 | `ctrl-d`       | `FGB_BINDKEY_DEL`                | Delete the selected branches or worktrees                           |
 | `ctrl-alt-d`   | `FGB_BINDKEY_EXTEND_DEL`         | Extended delete (see below)                                         |
-| `ctrl-o`       | `FGB_BINDKEY_INFO`               | Show branch information                                             |
+| `ctrl-o`       | `FGB_BINDKEY_INFO`               | Show branch information (see below); `ctrl-o`, `esc` or `q` hides it |
 | `ctrl-v`       | `FGB_BINDKEY_VERBOSE`            | Ask for the new worktree's path even with `--confirm`               |
 | `alt-n`        | `FGB_BINDKEY_NEW_BRANCH`         | Fork the branch; in `worktree` commands also add a worktree for it  |
 | `alt-N`        | `FGB_BINDKEY_NEW_BRANCH_VERBOSE` | Fork and add a worktree, always asking for its path                 |
@@ -296,6 +297,27 @@ branch:
 `<remote>/HEAD` is not listed: it is a symbolic ref, and selecting it would
 create a detached worktree.
 
+### Branch information
+
+`ctrl-o` (the info key) shows the branch's name, worktree, author, committer,
+dates, HEAD and commit message. `-i/--info-mode` (`FGB_INFO_MODE`) chooses
+where:
+
+- `preview` (default): in fzf's preview window, labeled `Info`, in place of
+  the commit graph. It follows the cursor, so you can move through the
+  filtered rows and read each branch. `ctrl-o`, `esc` or `q` brings back the
+  graph, or hides the preview again if it was hidden. While the info is not
+  shown, `esc` quits and `q` is typed into the query as usual. Needs fzf 0.49
+  or newer; older versions use `fullscreen` (reported at the `info` level).
+- `fullscreen`: the information replaces the list until you press `ctrl-o`,
+  `esc` or `q` (`ctrl-c` too, without quitting fzf).
+
+Either way, the list stays as you left it: the query, the selection and the
+row under the cursor are kept.
+
+With your own `FGB_FZF_OPTS`, `preview` brings back your `--preview` and
+`--preview-label`, or empties and hides the preview if you have none. `esc`
+and `q` are left alone when one of your `--bind` options uses them.
 ## Configuration
 
 Settings come from the command line, the environment, and the config file
@@ -327,6 +349,7 @@ keys are reported as warnings.
 | `FGB_FZF_OPTS`                   |        | see below                |
 | `FGB_COLOR`                      | `-C`   | `auto`                   |
 | `FGB_KEEP_SUBDIR`                | `-k`   | `false`                  |
+| `FGB_INFO_MODE`                  | `-i`   | `preview`                |
 | `FGB_LOG_LEVEL`                  | `-L`   | `notice`                 |
 
 Boolean settings take `true` or `false`, or `1/0`, `yes/no`, `on/off`, in any
@@ -344,8 +367,8 @@ which shell runs its commands, whether `fgb` can change directory, and, in a
 repository, whether it is bare, its main worktree, git common dir and the
 resolved worktree base path.
 
-`fgb config` takes the same `-s`, `-d`, `-u`, `-p` and `-C` options as the
-other commands. To check a whole command line, append `--show-config` to it;
+`fgb config` takes the same `-s`, `-d`, `-u`, `-p`, `-k`, `-i` and `-C`
+options as the other commands. To check a whole command line, append `--show-config` to it;
 the command is not run, and the report adds what it asked for (branches,
 path prompt, delete confirmation, fzf query):
 
