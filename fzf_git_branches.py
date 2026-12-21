@@ -17,11 +17,11 @@ import locale
 import logging
 import os
 import re
-import select
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
@@ -90,6 +90,7 @@ PICKER_KEYS = {
     "extended-del": ("FGB_BINDKEY_EXTEND_DEL", "ctrl-alt-d"),
     "info": ("FGB_BINDKEY_INFO", "ctrl-o"),
     "print": ("FGB_BINDKEY_PRINT", "alt-p"),
+    "info-mode": ("FGB_BINDKEY_INFO_MODE", "alt-z"),
     "verbose": ("FGB_BINDKEY_VERBOSE", "ctrl-v"),
     "fork": ("FGB_BINDKEY_NEW_BRANCH", "alt-n"),
     "fork-verbose": ("FGB_BINDKEY_NEW_BRANCH_VERBOSE", "alt-N"),
@@ -127,13 +128,16 @@ WT_PATH_MODES = (
 # Where the info key shows a branch: in fzf's preview window, following the
 # cursor, or on the whole screen until a key; the first one is the default
 INFO_MODES = ("preview", "fullscreen")
-# The preview label while the preview shows the info, by which the preview
-# mode tells what it shows ($FZF_PREVIEW_LABEL appeared in fzf 0.49): with
-# a second trailing space when the preview was hidden before, so that it is
-# hidden again when the info closes
-INFO_LABEL = " Info "
-INFO_LABEL_HIDDEN = " Info  "
+# The info key needs fzf 0.49 ($FZF_PREVIEW_LABEL, which tells the key
+# bindings that the preview window shows the info); fullscreen and the info
+# mode key need 0.59 (hide-input)
 FZF_INFO_PREVIEW_VERSION = (0, 49, 0)
+FZF_FULLSCREEN_VERSION = (0, 59, 0)
+# The info window beside the list, on the right, and over the whole picker
+# (fzf allows 99% at most); closing the info brings back the picker's own
+# preview window options
+SIDE_WINDOW = "right,50%,wrap"
+FULLSCREEN_WINDOW = "up,99%,wrap"
 # The print key ends fzf with become (fzf 0.38), which runs the info of the
 # row under the cursor in fzf's place; its output starts with this line, so
 # that fgb tells it from what fzf prints itself
@@ -326,6 +330,7 @@ Configuration:
   FGB_BINDKEY_EXTEND_DEL           extended delete key (ctrl-alt-d)
   FGB_BINDKEY_INFO                 info key (ctrl-o)
   FGB_BINDKEY_PRINT                print the info and quit key (alt-p)
+  FGB_BINDKEY_INFO_MODE            info beside or fullscreen key (alt-z)
   FGB_BINDKEY_VERBOSE              force path prompt key (ctrl-v)
   FGB_BINDKEY_NEW_BRANCH           fork branch key (alt-n)
   FGB_BINDKEY_NEW_BRANCH_VERBOSE   fork with custom path (alt-N)
@@ -361,6 +366,8 @@ PICKER_KEY_HELP = {
     "extended-del": "delete, and also the linked local or remote branch",
     "info": "show branch information, until this key, esc or q",
     "print": "print the branch information and quit",
+    "info-mode": "switch the shown information between beside the list and "
+    "fullscreen (not listed in the header; see the information's label)",
     "verbose": "ask for the worktree path even with --confirm",
     "fork": "fork the branch under the cursor (and add a worktree for it)",
     "fork-verbose": "fork and always ask for the worktree path",
@@ -411,9 +418,9 @@ KEEP_SUBDIR_HELP = (
     f"exists there (env: {ENV_KEEP_SUBDIR}, default: false)"
 )
 INFO_MODE_HELP = (
-    "where the info key shows the branch: preview (in fzf's preview window, "
-    "following the cursor, until the key, esc or q; needs fzf 0.49) or "
-    "fullscreen (on the whole screen until the key, esc or q) "
+    "where the info key first shows the branch: preview (in fzf's preview "
+    "window beside the list) or fullscreen (over the whole picker; needs fzf "
+    "0.59); the info mode key (alt-z) switches between them "
     f"(env: {ENV_INFO_MODE}, default: preview)"
 )
 SHOW_CONFIG_HELP = (
@@ -555,8 +562,8 @@ PICKER_TITLES = {
     "worktree total": "Manage Git Worktrees (total)",
 }
 PICKER_ACTIONS = {
-    "branch manage": ("del", "extended-del", "info", "print", "fork"),
-    "worktree manage": ("del", "extended-del", "info", "print"),
+    "branch manage": ("del", "extended-del", "info", "print", "info-mode", "fork"),
+    "worktree manage": ("del", "extended-del", "info", "print", "info-mode"),
     "worktree add": ROW_ACTIONS,
     "worktree total": ROW_ACTIONS,
 }
@@ -675,13 +682,8 @@ def build_parser(
     preview.add_argument("row")
     leaves["_preview"] = preview
     # Hidden: the info screen the picker's info key opens
+    # Hidden: the info the info and print keys show
     info = commands.add_parser("_info", parents=[parents["common"]], allow_abbrev=False)
-    info.add_argument("--key", default=PICKER_KEYS["info"][1])
-    info.add_argument("--preview", action="store_true")
-    # The preview mode's keys: print the fzf actions that switch the preview
-    info.add_argument("--switch", choices=("key", "esc", "q"))
-    info.add_argument("--show", default="")
-    info.add_argument("--back", default="")
     info.add_argument("row", nargs="?", default="")
     leaves["_info"] = info
     return parser, leaves
@@ -1052,93 +1054,20 @@ def stdin_is_tty() -> bool:
         return False
 
 
-# Seconds to wait for the rest of an escape sequence, such as an arrow key
-ESCAPE_DRAIN = 0.05
-
-
-def key_char(key: str) -> str:
-    """The character an fzf key name such as ctrl-o or ? sends; "" for the
-    other keys (alt and function keys send escape sequences)."""
-    match = re.fullmatch(r"ctrl-([a-z])", key)
-    if match:
-        return chr(ord(match.group(1)) & 0x1F)
-    return key if len(key) == 1 else ""
-
-
-def wait_to_close(key: str) -> None:
-    """Wait for `key`, Esc or q on the terminal; at once without one.
-
-    Any escape sequence (an arrow or alt key) counts as Esc, and ctrl-c
-    closes too: ISIG is turned off, so that it does not interrupt fzf and
-    the program that started it, and IEXTEN, so that ctrl-o and ctrl-v
-    reach the program.
-    """
-    if not stdin_is_tty():
-        return
-    closing = {"\x1b", "\x03", "q", "Q", key_char(key)} - {""}
-    fd = sys.stdin.fileno()
-    saved = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd)
-        mode = termios.tcgetattr(fd)
-        mode[3] &= ~(termios.IEXTEN | termios.ISIG)
-        termios.tcsetattr(fd, termios.TCSANOW, mode)
-        while True:
-            char = os.read(fd, 1).decode(errors="replace")
-            if char == "\x1b":
-                while select.select([fd], [], [], ESCAPE_DRAIN)[0]:
-                    os.read(fd, 16)
-            if not char or char in closing:
-                return
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-
-
-def cmd_info(settings: Settings, key: str, row: str, preview: bool) -> int:
-    """The info key's screen: the row's branch, until `key`, Esc or q; in
-    fzf's preview window (`preview`) only the branch."""
+def cmd_info(settings: Settings, row: str) -> int:
+    """The info the info and print keys show: the row's branch."""
     if len(row) < len("[]"):  # no row under the cursor
         return 0
     app = Fgb(settings, None)
     app.load_worktrees()
     _, name = parse_row(row)
-    app.print_branch_info(name)
-    if preview:
-        return 0
-    emit(f"\n{paint(f'{key}, esc, q: back to the list', COLOR_DIM)}", end="")
-    with contextlib.suppress(KeyboardInterrupt):
-        wait_to_close(key)
-    emit()
-    return 0
+    return app.print_branch_info(name)
 
 
 def print_action(command: str) -> str:
     """The print key's fzf action: end fzf, running `command` after a
     PRINT_MARK line in its place."""
     return fzf_action("become", f"printf '%s\\n' {PRINT_MARK}; {command}")
-
-
-def info_switch(key: str, command: str, back: str) -> str:
-    """The fzf actions of a preview mode key (the info `key`, esc or q):
-    show the info in the preview window, or bring back the preview `back`
-    restores when it shows the info already; esc and q act as usual then.
-    fzf tells the preview label, and FZF_PREVIEW_LINES while it is shown.
-    """
-    label = os.environ.get("FZF_PREVIEW_LABEL", "")
-    if label == INFO_LABEL:
-        return back
-    if label == INFO_LABEL_HIDDEN:
-        return f"{back}+hide-preview"
-    if key != "key":
-        return {"esc": "abort", "q": "put(q)"}[key]
-    shown = os.environ.get("FZF_PREVIEW_LINES", "")
-    new_label = INFO_LABEL if shown else INFO_LABEL_HIDDEN
-    # The label after show-preview: fzf draws a window it creates hidden
-    # with the label it had then
-    return (
-        f"{fzf_action('change-preview', command)}+show-preview+"
-        f"{fzf_action('change-preview-label', new_label)}"
-    )
 
 
 def confirm(prompt: str) -> bool:
@@ -1336,16 +1265,46 @@ def preview_command() -> str:
     return f"{shlex.join([*command, '_preview'])} {{1}}"
 
 
-def info_command(key: str, preview: bool = False) -> str:
-    """The picker's info screen: this program itself, quoted for sh. The
-    preview is a pipe: its colors follow the picker's, not the pipe."""
-    command = [sys.executable, script_path()]
-    if preview:
-        command += [f"--color={'always' if colors_on() else 'never'}"]
-    elif COLOR.mode == "never":
-        command += ["--color=never"]
-    command += ["_info", f"--key={key}", *(["--preview"] if preview else [])]
-    return f"{shlex.join(command)} {{1}}"
+def info_command() -> str:
+    """The info of the row under the cursor: this program itself, quoted
+    for sh. fzf reads it from a pipe: its colors follow the picker's."""
+    color = f"--color={'always' if colors_on() else 'never'}"
+    return f"{shlex.join([sys.executable, script_path(), color, '_info'])} {{1}}"
+
+
+def info_label(
+    closers: Sequence[str],
+    switch: tuple[str, str] | None,
+    print_key: str,
+    scroll: bool,
+) -> str:
+    """The label of the info window: the keys that close it, switch its
+    mode (`switch`: the key and the mode it switches to), print it and
+    scroll it (`scroll`), colored as the hints of the header."""
+    hints = [("/".join(closers), "close")] if closers else []
+    if switch:
+        hints.append(switch)
+    if print_key:
+        hints.append((print_key, "print & quit"))
+    if scroll:
+        hints.append(("shift-up/down", "scroll"))
+    text = "  ".join(
+        f"{paint(key, COLOR_YELLOW_BOLD)} {paint(label, COLOR_DIM)}"
+        for key, label in hints
+    )
+    return f" {text} "
+
+
+def say(actions: str) -> str:
+    """A sh command that prints fzf actions, for a transform."""
+    return f"printf '%s\\n' {shlex.quote(actions)}"
+
+
+def sh_transform(script: str) -> str:
+    """An fzf transform that runs `script` with sh, whatever shell fzf runs
+    commands with. The placeholders in it are escaped: fzf fills them in
+    when it runs the actions the script prints."""
+    return f"transform:{escape_placeholders(f'sh -c {shlex.quote(script)}')}"
 
 
 def option_value(args: Sequence[str], name: str) -> str | None:
@@ -1852,20 +1811,21 @@ class Fgb:
         """
         self.fzf_ver = self.fzf_ver or fzf_version()
         args, env = self.fzf_args()
-        if self.fzf_ver < FZF_BECOME_VERSION:
-            wanted = ".".join(map(str, FZF_BECOME_VERSION))
-            LOG.info(f"The print key needs fzf {wanted}; it is not bound")
-            actions = [action for action in actions if action != "print"]
-        # The info key shows the info from fzf, which goes on with the same
-        # rows, cursor and selection, and the print key runs the preview in
-        # fzf's place (info_binds); the others end fzf
-        bound = ("info", "print")
+        actions = self.supported_actions(actions)
+        # The info keys act in fzf, which goes on with the same rows, cursor
+        # and selection, and the print key runs the info in fzf's place
+        # (info_binds); the others end fzf
+        bound = ("info", "print", "info-mode")
         expected = [a for a in (*actions, *VIEW_ACTIONS) if a not in bound]
         keys = {self.settings.keys[action]: action for action in expected}
         used = {*keys, *(hint.split(":", 1)[0] for hint in bind_keys(args))}
-        binds = self.info_binds(args, used, "print" in actions)
+        # The info mode key is hinted in the info window's label only
         hints = key_hints(
-            [f"{self.settings.keys[action]}:{action}" for action in actions]
+            [
+                f"{self.settings.keys[action]}:{action}"
+                for action in actions
+                if action != "info-mode"
+            ]
             + bind_keys(args)
         )
         view_hints = key_hints(
@@ -1874,113 +1834,217 @@ class Fgb:
         # Header text without a color of its own in the terminal's default
         # color, not in the header color of the fzf theme
         color = ["--color=header:-1"] if colors_on() else []
-        while True:
-            lines, columns = render()
-            heading = titled(title, self.describe_order())
-            command = [
-                "fzf",
-                "--height",
-                "80%",
-                "--reverse",
-                *(["--no-color"] if COLOR.mode == "never" else color),
-                *args,
-                *binds,
-                "--print-query",
-                f"--expect={','.join(keys)}",
-                "--header",
-                f"{paint(f'{heading}:', COLOR_BLUE_BOLD)} {hints}\n"
-                f"{paint('View:', COLOR_BLUE_BOLD)} {view_hints}\n\n"
-                f"{table_header(columns, lines)}",
-            ]
-            if self.query:
-                command.append(f"--query={self.query}")
-            log_command(command, env=env)
-            result = subprocess.run(
-                command,
-                input="".join(f"{line}\n" for line in lines),
-                stdout=subprocess.PIPE,
-                text=True,
-                env=env,
-                check=False,
-            )
-            if result.stdout.startswith(f"{PRINT_MARK}\n"):
-                log_command(command, result.returncode, "(the preview, printed)")
-                emit(result.stdout.removeprefix(f"{PRINT_MARK}\n"), end="")
-                return None
-            output = ANSI_ESCAPE.sub("", result.stdout)
-            log_command(command, result.returncode, output)
-            # The query, the --expect key ("" for Enter), the selected rows
-            query, key, *selected = [*output.rstrip("\n").split("\n"), "", ""]
-            action = keys.get(key, "")
-            if action in VIEW_ACTIONS:
-                self.query = query
-                self.change_order(action)
-                continue
-            selected = [line for line in selected if line]
-            if not selected:
-                LOG.info("Nothing picked in fzf")
-                return None
-            tokens = [line.split(" ", 1)[0] for line in selected]
-            LOG.info(f"Picked {', '.join(tokens)} with {key or 'enter'}")
-            return action, tokens
+        state = Path(tempfile.mkdtemp(prefix="fgb-"))
+        try:
+            binds = self.info_binds(args, used, actions, state / "fullscreen")
+            while True:
+                lines, columns = render()
+                heading = titled(title, self.describe_order())
+                command = [
+                    "fzf",
+                    "--height",
+                    "80%",
+                    "--reverse",
+                    *(["--no-color"] if COLOR.mode == "never" else color),
+                    *args,
+                    *binds,
+                    "--print-query",
+                    f"--expect={','.join(keys)}",
+                    "--header",
+                    f"{paint(f'{heading}:', COLOR_BLUE_BOLD)} {hints}\n"
+                    f"{paint('View:', COLOR_BLUE_BOLD)} {view_hints}\n\n"
+                    f"{table_header(columns, lines)}",
+                ]
+                if self.query:
+                    command.append(f"--query={self.query}")
+                log_command(command, env=env)
+                result = subprocess.run(
+                    command,
+                    input="".join(f"{line}\n" for line in lines),
+                    stdout=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                if result.stdout.startswith(f"{PRINT_MARK}\n"):
+                    log_command(command, result.returncode, "(the preview, printed)")
+                    emit(result.stdout.removeprefix(f"{PRINT_MARK}\n"), end="")
+                    return None
+                output = ANSI_ESCAPE.sub("", result.stdout)
+                log_command(command, result.returncode, output)
+                # The query, the --expect key ("" for Enter), the selected rows
+                query, key, *selected = [*output.rstrip("\n").split("\n"), "", ""]
+                action = keys.get(key, "")
+                if action in VIEW_ACTIONS:
+                    self.query = query
+                    self.change_order(action)
+                    continue
+                selected = [line for line in selected if line]
+                if not selected:
+                    LOG.info("Nothing picked in fzf")
+                    return None
+                tokens = [line.split(" ", 1)[0] for line in selected]
+                LOG.info(f"Picked {', '.join(tokens)} with {key or 'enter'}")
+                return action, tokens
+        finally:
+            shutil.rmtree(state, ignore_errors=True)
+
+    def supported_actions(self, actions: Sequence[str]) -> list[str]:
+        """`actions` without the info keys the fzf version cannot bind,
+        which the log tells about."""
+        result = list(actions)
+        missing = []
+        if self.fzf_ver < FZF_BECOME_VERSION:
+            missing.append(("print", FZF_BECOME_VERSION))
+        if self.fzf_ver < FZF_INFO_PREVIEW_VERSION:
+            missing.append(("info", FZF_INFO_PREVIEW_VERSION))
+        if self.fzf_ver < FZF_FULLSCREEN_VERSION:
+            missing.append(("info-mode", FZF_FULLSCREEN_VERSION))
+        for action, version in missing:
+            if action in result:
+                wanted = ".".join(map(str, version))
+                LOG.info(f"The {action} key needs fzf {wanted}; it is not bound")
+                result.remove(action)
+        fullscreen = self.settings.info_mode == "fullscreen"
+        if fullscreen and "info" in result and "info-mode" not in result:
+            wanted = ".".join(map(str, FZF_FULLSCREEN_VERSION))
+            LOG.info(f"The fullscreen info needs fzf {wanted}; showing it beside")
+        return result
 
     def info_binds(
-        self, args: Sequence[str], used: set[str], with_print: bool
+        self,
+        args: Sequence[str],
+        used: set[str],
+        actions: Sequence[str],
+        state: Path,
     ) -> list[str]:
-        """The --bind options of the info key, and the print key when
-        `with_print`; `used` are the keys bound already, which esc and q
-        leave alone.
+        """The --bind options of the info, print and info mode keys among
+        `actions`; `used` are the keys bound already, which esc and q leave
+        alone, and `state` the file whose existence tells that the info
+        opens fullscreen.
 
-        fullscreen: fzf runs the info screen (execute) and goes on. preview:
-        the key shows the info in the preview window, which follows the
-        cursor, and the key, esc or q bring back the preview there was (see
-        info_switch). The commands are plain enough for any shell fzf may
-        run them with: sh, or the user's $SHELL with FGB_FZF_OPTS.
+        The info key shows the info of the row under the cursor in fzf's
+        preview window, in place of what it showed: beside the list, on the
+        right, or over the whole picker with the prompt and the header hidden
+        (fullscreen). It follows the cursor and scrolls like any preview.
+        The key, esc and q bring back the preview there was (its command,
+        label, window options, and hidden or not). The info mode key
+        switches between the two while the info is shown; the info key
+        opens it in the mode used last.
+
+        The window's label lists these keys, and tells the bindings the
+        mode and that the info is shown ($FZF_PREVIEW_LABEL, compared
+        exactly; fzf keeps its colors): each mode has two labels, the second
+        with a trailing space when the preview was hidden before
+        ($FZF_PREVIEW_LINES is empty then). The bindings run sh, whatever
+        shell fzf runs commands with.
         """
-        key = self.settings.keys["info"]
-        mode = self.settings.info_mode
-        if mode == "preview" and self.fzf_ver < FZF_INFO_PREVIEW_VERSION:
-            wanted = ".".join(map(str, FZF_INFO_PREVIEW_VERSION))
-            LOG.info(f"The info preview needs fzf {wanted}; using fullscreen")
-            mode = "fullscreen"
-        print_key = self.settings.keys["print"]
-        info = info_command(key, preview=True)
-        # The print key prints the info in both modes, whatever the preview
-        # shows; fzf fills in the row when it runs the command
-        binds = [f"--bind={print_key}:{print_action(info)}"] if with_print else []
-        if mode == "fullscreen":
-            execute = fzf_action("execute", info_command(key))
-            return [f"--bind={key}:{execute}", *binds]
+        keys = self.settings.keys
+        binds = []
+        if "print" in actions:
+            # fzf fills in the row when it runs the command
+            binds.append(f"--bind={keys['print']}:{print_action(info_command())}")
+        if "info" not in actions:
+            return binds
+        switching = "info-mode" in actions
+        if switching and self.settings.info_mode == "fullscreen":
+            state.touch()
+        closers = [keys["info"]]
+        # esc and q close the info first, unless other actions use them
+        closers += [k for k in ("esc", "q") if k not in used and k not in closers]
+        closers = [k for k in closers if k not in (keys["print"], keys["info-mode"])]
+        print_key = keys["print"] if "print" in actions else ""
+        modes = ("preview", "fullscreen") if switching else ("preview",)
+        targets = {"preview": "fullscreen", "fullscreen": "beside"}
+        labels = {
+            (mode, hidden): info_label(
+                closers,
+                (keys["info-mode"], targets[mode]) if switching else None,
+                print_key,
+                # beside the list the window is too narrow for every hint
+                scroll=mode == "fullscreen",
+            )
+            + (" " if hidden else "")
+            for mode in modes
+            for hidden in (False, True)
+        }
         preview = option_value(args, "--preview") or ""
         label = option_value(args, "--preview-label") or ""
-        if preview:
-            back = (
-                f"{fzf_action('change-preview', preview)}+"
-                f"{fzf_action('change-preview-label', label)}"
-            )
-        else:
-            back = "change-preview()+change-preview-label()"
-        base = [sys.executable, script_path(), "_info"]
-        base += [f"--show={info}", f"--back={back}"]
-
-        def switch(which: str) -> str:
-            # fzf fills in the placeholders of the printed actions later
-            command = escape_placeholders(shlex.join([*base, f"--switch={which}"]))
-            return f"transform:{command}"
-
-        binds.insert(0, f"--bind={key}:{switch('key')}")
-        # esc and q need fgb only while the info is shown
-        labels = (INFO_LABEL, INFO_LABEL_HIDDEN)
-        shown = " || ".join(
-            f'[ "$FZF_PREVIEW_LABEL" = {shlex.quote(label)} ]' for label in labels
+        restore = (
+            f"{fzf_action('change-preview', preview)}+"
+            f"{fzf_action('change-preview-label', label)}"
         )
-        for other, otherwise in (("esc", "abort"), ("q", "put(q)")):
-            if other not in used and other not in (key, print_key):
-                run_switch = switch(other).removeprefix("transform:")
-                binds.append(
-                    f"--bind={other}:transform:{shown} && {run_switch} "
-                    f"|| echo {shlex.quote(otherwise)}"
+        info = fzf_action("change-preview", info_command())
+
+        def window(mode: str, hidden: bool) -> str:
+            """Show the info in `mode`; show-preview first: fzf draws a window
+            it creates hidden with the label it had then."""
+            label = fzf_action("change-preview-label", labels[mode, hidden])
+            if mode == "fullscreen":
+                return (
+                    f"{fzf_action('change-preview-window', FULLSCREEN_WINDOW)}+"
+                    f"show-preview+{label}+hide-input+hide-header"
                 )
+            show = "+show-input+show-header" if switching else ""
+            return (
+                f"{fzf_action('change-preview-window', SIDE_WINDOW)}+"
+                f"show-preview+{label}{show}"
+            )
+
+        def close(mode: str, hidden: bool) -> str:
+            # The picker's own window options (fzf inherits them for an
+            # empty value), and the visibility they would undo
+            text = f"{restore}+change-preview-window()"
+            if mode == "fullscreen":
+                text += "+show-input+show-header"
+            return text + ("+hide-preview" if hidden else "+show-preview")
+
+        def by_label(action: Callable[[str, bool], str], otherwise: str) -> str:
+            """A sh case over the info labels: `action` of the mode shown,
+            else the `otherwise` sh command."""
+            cases = "".join(
+                f"{shlex.quote(label)}) {say(action(mode, hidden))};; "
+                for (mode, hidden), label in labels.items()
+            )
+            return f'case "$FZF_PREVIEW_LABEL" in {cases}*) {otherwise};; esac'
+
+        flag = shlex.quote(str(state))
+
+        def opening(mode: str) -> str:
+            return (
+                'if [ -n "$FZF_PREVIEW_LINES" ]; then '
+                f"{say(f'{info}+{window(mode, False)}')}; else "
+                f"{say(f'{info}+{window(mode, True)}')}; fi"
+            )
+
+        open_info = (
+            f"if [ -e {flag} ]; then {opening('fullscreen')}; "
+            f"else {opening('preview')}; fi"
+            if switching
+            else opening("preview")
+        )
+        binds.append(
+            f"--bind={keys['info']}:{sh_transform(by_label(close, open_info))}"
+        )
+        for key, otherwise in (("esc", "abort"), ("q", "put(q)")):
+            if key in closers and key != keys["info"]:
+                script = by_label(close, say(otherwise))
+                binds.append(f"--bind={key}:{sh_transform(script)}")
+        if switching:
+
+            def switch(mode: str, hidden: bool) -> str:
+                return window(targets[mode].replace("beside", "preview"), hidden)
+
+            # Remember the mode for the next time the info key opens it (touch:
+            # a failed redirection would end sh)
+            cases = "".join(
+                f"{shlex.quote(label)}) "
+                + (f"rm -f {flag}" if mode == "fullscreen" else f"touch {flag}")
+                + f"; {say(switch(mode, hidden))};; "
+                for (mode, hidden), label in labels.items()
+            )
+            script = f'case "$FZF_PREVIEW_LABEL" in {cases}esac'
+            binds.append(f"--bind={keys['info-mode']}:{sh_transform(script)}")
         return binds
 
     def prompt_text(self, message: str, initial: str) -> str | None:
@@ -3461,14 +3525,11 @@ def read_config(args: argparse.Namespace, report: bool) -> ConfigSource:
 
 
 def run_hidden(args: argparse.Namespace, config: dict[str, str]) -> int:
-    """The commands fzf runs: the preview and the info screen."""
+    """The commands fzf runs: the preview and the info."""
     if args.command == "_preview":
         return cmd_preview(args.row)
-    if args.switch:
-        print(info_switch(args.switch, args.show, args.back))
-        return 0
     in_repository()
-    return cmd_info(settings_from(args, config), args.key, args.row, args.preview)
+    return cmd_info(settings_from(args, config), args.row)
 
 
 def run(args: argparse.Namespace, query: str) -> int:

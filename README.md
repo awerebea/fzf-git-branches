@@ -163,7 +163,7 @@ Every command has `-h/--help`, `--version` and `--show-config` (see
 | `-u, --author-format FORMAT` | all list/picker commands    | Author column format                                            |
 | `-p, --wt-path-display MODE` | `worktree *`                | How worktree paths are shown (see below)                        |
 | `-k, --keep-subdir`          | `worktree manage/add/total` | Keep the current subdirectory (see below); `--no-keep-subdir` turns it off |
-| `-i, --info-mode MODE`       | `branch manage`, `worktree manage/add/total` | Where the info key shows a branch: `preview` (default) or `fullscreen` (see below) |
+| `-i, --info-mode MODE`       | `branch manage`, `worktree manage/add/total` | Where the info key first shows a branch: `preview` (default) or `fullscreen` (see below) |
 | `-r, --remotes`              | `branch *`, `worktree add/total` | Remote branches only (default: local only)                 |
 | `-a, --all`                  | `branch *`, `worktree add/total` | Local and remote branches                                  |
 | `-c, --confirm`              | `worktree add/total`        | No path prompt: new worktrees go to `<base path>/<branch>`      |
@@ -202,6 +202,7 @@ In the picker (change the action keys with the `FGB_BINDKEY_*` settings):
 | `ctrl-alt-d`   | `FGB_BINDKEY_EXTEND_DEL`         | Extended delete (see below)                                         |
 | `ctrl-o`       | `FGB_BINDKEY_INFO`               | Show branch information (see below); `ctrl-o`, `esc` or `q` hides it |
 | `alt-p`        | `FGB_BINDKEY_PRINT`              | Print the branch information and quit (see below)                   |
+| `alt-z`        | `FGB_BINDKEY_INFO_MODE`          | While the information is shown: show it beside the list or fullscreen (see below) |
 | `ctrl-v`       | `FGB_BINDKEY_VERBOSE`            | Ask for the new worktree's path even with `--confirm`               |
 | `alt-n`        | `FGB_BINDKEY_NEW_BRANCH`         | Fork the branch; in `worktree` commands also add a worktree for it  |
 | `alt-N`        | `FGB_BINDKEY_NEW_BRANCH_VERBOSE` | Fork and add a worktree, always asking for its path                 |
@@ -301,24 +302,44 @@ create a detached worktree.
 ### Branch information
 
 `ctrl-o` (the info key) shows the branch's name, worktree, author, committer,
-dates, HEAD and commit message. `-i/--info-mode` (`FGB_INFO_MODE`) chooses
-where:
+dates, HEAD and commit message in fzf's preview window, in place of the commit
+graph. It follows the cursor, so you can move through the filtered rows and
+read each branch, and it scrolls like any preview. The window shows it in one
+of two modes:
 
-- `preview` (default): in fzf's preview window, labeled `Info`, in place of
-  the commit graph. It follows the cursor, so you can move through the
-  filtered rows and read each branch. `ctrl-o`, `esc` or `q` brings back the
-  graph, or hides the preview again if it was hidden. While the info is not
-  shown, `esc` quits and `q` is typed into the query as usual. Needs fzf 0.49
-  or newer; older versions use `fullscreen` (reported at the `info` level).
-- `fullscreen`: the information replaces the list until you press `ctrl-o`,
-  `esc` or `q` (`ctrl-c` too, without quitting fzf).
+- beside the list (`preview`): on the right half, wrapping long lines,
+  wherever the picker's own preview window is;
+- `fullscreen`: over the whole picker, with the prompt and the header hidden.
 
-Either way, the list stays as you left it: the query, the selection and the
-row under the cursor are kept.
+`alt-z` (the info mode key) switches between the two while the information is
+shown; it does nothing otherwise. `ctrl-o` then opens it in the mode used last;
+`-i/--info-mode` (`FGB_INFO_MODE`) only sets the mode a picker starts with.
 
-With your own `FGB_FZF_OPTS`, `preview` brings back your `--preview` and
+`ctrl-o`, `esc` or `q` close it in both modes and bring back what the preview
+window showed before: the graph, its label and window options, hidden again if
+it was hidden. While the information is not shown, `esc` quits and `q` is
+typed into the query as usual. The list stays as you left it: the query, the
+selection and the row under the cursor are kept.
+
+While it is shown, the window's label lists its keys, for example:
+
+```text
+ ctrl-o/esc/q close  alt-z fullscreen  alt-p print & quit
+ ctrl-o/esc/q close  alt-z beside  alt-p print & quit  shift-up/down scroll
+```
+
+`alt-z` is hinted only there, not in the header. The scroll keys are listed in
+fullscreen only, where there is room for them.
+
+With your own `FGB_FZF_OPTS`, closing brings back your `--preview` and
 `--preview-label`, or empties and hides the preview if you have none. `esc`
-and `q` are left alone when one of your `--bind` options uses them.
+and `q` are left alone (and not listed) when one of your `--bind` options uses
+them. The key bindings run `sh`, whatever `$SHELL` fzf uses.
+
+The information needs fzf 0.49 or newer, and `fullscreen` and `alt-z` need
+0.59 (`hide-input`). With fzf 0.49 to 0.58 the information is shown beside the
+list only and `alt-z` is not bound; with an older fzf `ctrl-o` is not bound.
+Both are reported at the `info` log level.
 
 `alt-p` (the print key) quits the picker and prints the branch information
 of the row under the cursor to stdout, in both modes, whether the information
@@ -350,6 +371,7 @@ keys are reported as warnings.
 | `FGB_BINDKEY_EXTEND_DEL`         |        | `ctrl-alt-d`             |
 | `FGB_BINDKEY_INFO`               |        | `ctrl-o`                 |
 | `FGB_BINDKEY_PRINT`              |        | `alt-p`                  |
+| `FGB_BINDKEY_INFO_MODE`          |        | `alt-z`                  |
 | `FGB_BINDKEY_VERBOSE`            |        | `ctrl-v`                 |
 | `FGB_BINDKEY_NEW_BRANCH`         |        | `alt-n`                  |
 | `FGB_BINDKEY_NEW_BRANCH_VERBOSE` |        | `alt-N`                  |

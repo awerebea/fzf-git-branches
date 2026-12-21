@@ -49,9 +49,10 @@ FGB_WT_BASE_PATH_REGULAR=./wt # default
 # parent that exists there. true or false (also 1/0, yes/no, on/off).
 FGB_KEEP_SUBDIR=true # default: false
 
-# Where the info key (FGB_BINDKEY_INFO) shows a branch: preview (in fzf's
-# preview window, following the cursor; needs fzf 0.49) or fullscreen (in
-# place of the list). In both, the info key, esc or q go back.
+# Where the info key (FGB_BINDKEY_INFO) first shows a branch, in fzf's
+# preview window: preview (beside the list) or fullscreen (over the whole
+# picker; needs fzf 0.59). The info mode key switches between them while the
+# info is shown; the info key, esc or q close it.
 FGB_INFO_MODE=preview # default
 
 # ---------------------------------------------------------------------------
@@ -62,6 +63,7 @@ FGB_BINDKEY_DEL=ctrl-d                # default -- delete branch / worktree
 FGB_BINDKEY_EXTEND_DEL=ctrl-alt-d     # default -- extended delete (also removes linked branch/remote)
 FGB_BINDKEY_INFO=ctrl-o               # default -- show branch info (see FGB_INFO_MODE)
 FGB_BINDKEY_PRINT=alt-p               # default -- print the branch info and quit
+FGB_BINDKEY_INFO_MODE=alt-z           # default -- info beside the list or fullscreen
 FGB_BINDKEY_VERBOSE=ctrl-v            # default -- force path confirmation when adding a worktree
 FGB_BINDKEY_NEW_BRANCH=alt-n          # default -- fork selected branch and create worktree
 FGB_BINDKEY_NEW_BRANCH_VERBOSE=alt-N  # default -- same but always prompt for path
