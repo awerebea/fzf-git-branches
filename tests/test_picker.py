@@ -262,33 +262,6 @@ def test_info_preview_shows_colored_info(
     assert "back to the list" not in out
 
 
-@pytest.mark.parametrize(
-    ("env", "shown", "printed"),
-    [
-        # Not the info: the preview's own command, or the info without one
-        ({}, "info {1}", "graph {1}"),
-        ({"FZF_PREVIEW_LABEL": " Info "}, "info {1}", "info {1}"),
-        ({"FZF_PREVIEW_LABEL": " Info  "}, "info {1}", "info {1}"),
-    ],
-)
-def test_print_switch(
-    env: dict[str, str],
-    shown: str,
-    printed: str,
-    monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.delenv("FZF_PREVIEW_LABEL", raising=False)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    args = ["_info", "--switch=print", f"--show={shown}", "--back=back"]
-    out = run(capfd, *args, "--preview-command=graph {1}")[1]
-    assert out == f"become(printf '%s\\n' @@fgb-print@@; {printed})\n"
-    # Without a preview command, the info is printed
-    out = run(capfd, *args, "--preview-command=")[1]
-    assert out == f"become(printf '%s\\n' @@fgb-print@@; {shown})\n"
-
-
 def test_print_key_binds(
     plain: Path,
     stub: Stub,
@@ -296,19 +269,17 @@ def test_print_key_binds(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(plain)
+    # The info of the row under the cursor, in both modes, whatever the
+    # preview shows; fzf fills in the row when it runs the command
     run(capfd, "branch", "manage")
-    bound = binds(stub.calls()[0]["args"])
-    assert bound["alt-p"].startswith("transform:")
-    assert "--switch=print" in bound["alt-p"]
-    assert "alt-p" not in next(
-        arg for arg in stub.calls()[0]["args"] if arg.startswith("--expect=")
-    )
-    # fullscreen: the preview's command, filled in by fzf when it runs
     monkeypatch.setenv("FGB_BINDKEY_PRINT", "ctrl-p")
     run(capfd, "branch", "manage", "-i", "fullscreen")
-    action = binds(stub.calls()[1]["args"])["ctrl-p"]
-    assert action.startswith("become(printf '%s\\n' @@fgb-print@@; ")
-    assert action.endswith(" _preview {1})")
+    for call, key in ((0, "alt-p"), (1, "ctrl-p")):
+        args = stub.calls()[call]["args"]
+        action = binds(args)[key]
+        assert action.startswith("become(printf '%s\\n' @@fgb-print@@; ")
+        assert action.endswith(" _info --key=ctrl-o --preview {1})")
+        assert key not in next(arg for arg in args if arg.startswith("--expect="))
     # fzf without become: no print key, and none listed
     monkeypatch.setenv("FGB_STUB_VERSION", "0.37.0")
     err = run(capfd, "-L", "info", "branch", "manage")[2]

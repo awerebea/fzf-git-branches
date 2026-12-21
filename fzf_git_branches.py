@@ -134,9 +134,9 @@ INFO_MODES = ("preview", "fullscreen")
 INFO_LABEL = " Info "
 INFO_LABEL_HIDDEN = " Info  "
 FZF_INFO_PREVIEW_VERSION = (0, 49, 0)
-# The print key ends fzf with become (fzf 0.38), which runs the preview's
-# command in fzf's place; its output starts with this line, so that fgb
-# tells it from what fzf prints itself
+# The print key ends fzf with become (fzf 0.38), which runs the info of the
+# row under the cursor in fzf's place; its output starts with this line, so
+# that fgb tells it from what fzf prints itself
 FZF_BECOME_VERSION = (0, 38, 0)
 PRINT_MARK = "@@fgb-print@@"
 # fzf placeholders ({}, {1}, {+f}, {q}); escaped as \{...} in the actions a
@@ -325,7 +325,7 @@ Configuration:
   FGB_BINDKEY_DEL                  delete key (ctrl-d)
   FGB_BINDKEY_EXTEND_DEL           extended delete key (ctrl-alt-d)
   FGB_BINDKEY_INFO                 info key (ctrl-o)
-  FGB_BINDKEY_PRINT                print the preview and quit key (alt-p)
+  FGB_BINDKEY_PRINT                print the info and quit key (alt-p)
   FGB_BINDKEY_VERBOSE              force path prompt key (ctrl-v)
   FGB_BINDKEY_NEW_BRANCH           fork branch key (alt-n)
   FGB_BINDKEY_NEW_BRANCH_VERBOSE   fork with custom path (alt-N)
@@ -360,7 +360,7 @@ PICKER_KEY_HELP = {
     "del": "delete the selected branches or worktrees",
     "extended-del": "delete, and also the linked local or remote branch",
     "info": "show branch information, until this key, esc or q",
-    "print": "print what the preview window shows (the info or the graph) and quit",
+    "print": "print the branch information and quit",
     "verbose": "ask for the worktree path even with --confirm",
     "fork": "fork the branch under the cursor (and add a worktree for it)",
     "fork-verbose": "fork and always ask for the worktree path",
@@ -679,8 +679,7 @@ def build_parser(
     info.add_argument("--key", default=PICKER_KEYS["info"][1])
     info.add_argument("--preview", action="store_true")
     # The preview mode's keys: print the fzf actions that switch the preview
-    info.add_argument("--switch", choices=("key", "esc", "q", "print"))
-    info.add_argument("--preview-command", default="")
+    info.add_argument("--switch", choices=("key", "esc", "q"))
     info.add_argument("--show", default="")
     info.add_argument("--back", default="")
     info.add_argument("row", nargs="?", default="")
@@ -1119,18 +1118,13 @@ def print_action(command: str) -> str:
     return fzf_action("become", f"printf '%s\\n' {PRINT_MARK}; {command}")
 
 
-def info_switch(key: str, command: str, back: str, preview: str = "") -> str:
-    """The fzf actions of a preview mode key (the info `key`, esc, q or
-    print): show the info in the preview window, or bring back the preview
-    `back` restores when it shows the info already; esc and q act as usual
-    then. print prints what the preview shows: the info, or the `preview`
-    command's output (the info when there is no preview command). fzf tells
-    the preview label, and FZF_PREVIEW_LINES while it is shown.
+def info_switch(key: str, command: str, back: str) -> str:
+    """The fzf actions of a preview mode key (the info `key`, esc or q):
+    show the info in the preview window, or bring back the preview `back`
+    restores when it shows the info already; esc and q act as usual then.
+    fzf tells the preview label, and FZF_PREVIEW_LINES while it is shown.
     """
     label = os.environ.get("FZF_PREVIEW_LABEL", "")
-    if key == "print":
-        info_shown = label in (INFO_LABEL, INFO_LABEL_HIDDEN)
-        return print_action(command if info_shown or not preview else preview)
     if label == INFO_LABEL:
         return back
     if label == INFO_LABEL_HIDDEN:
@@ -1950,13 +1944,14 @@ class Fgb:
             LOG.info(f"The info preview needs fzf {wanted}; using fullscreen")
             mode = "fullscreen"
         print_key = self.settings.keys["print"]
-        preview = option_value(args, "--preview") or ""
         info = info_command(key, preview=True)
+        # The print key prints the info in both modes, whatever the preview
+        # shows; fzf fills in the row when it runs the command
+        binds = [f"--bind={print_key}:{print_action(info)}"] if with_print else []
         if mode == "fullscreen":
-            binds = [f"--bind={key}:{fzf_action('execute', info_command(key))}"]
-            if with_print:
-                binds.append(f"--bind={print_key}:{print_action(preview or info)}")
-            return binds
+            execute = fzf_action("execute", info_command(key))
+            return [f"--bind={key}:{execute}", *binds]
+        preview = option_value(args, "--preview") or ""
         label = option_value(args, "--preview-label") or ""
         if preview:
             back = (
@@ -1966,16 +1961,14 @@ class Fgb:
         else:
             back = "change-preview()+change-preview-label()"
         base = [sys.executable, script_path(), "_info"]
-        base += [f"--show={info}", f"--back={back}", f"--preview-command={preview}"]
+        base += [f"--show={info}", f"--back={back}"]
 
         def switch(which: str) -> str:
             # fzf fills in the placeholders of the printed actions later
             command = escape_placeholders(shlex.join([*base, f"--switch={which}"]))
             return f"transform:{command}"
 
-        binds = [f"--bind={key}:{switch('key')}"]
-        if with_print:
-            binds.append(f"--bind={print_key}:{switch('print')}")
+        binds.insert(0, f"--bind={key}:{switch('key')}")
         # esc and q need fgb only while the info is shown
         labels = (INFO_LABEL, INFO_LABEL_HIDDEN)
         shown = " || ".join(
@@ -3472,7 +3465,7 @@ def run_hidden(args: argparse.Namespace, config: dict[str, str]) -> int:
     if args.command == "_preview":
         return cmd_preview(args.row)
     if args.switch:
-        print(info_switch(args.switch, args.show, args.back, args.preview_command))
+        print(info_switch(args.switch, args.show, args.back))
         return 0
     in_repository()
     return cmd_info(settings_from(args, config), args.key, args.row, args.preview)
