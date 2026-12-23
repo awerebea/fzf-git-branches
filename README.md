@@ -220,6 +220,17 @@ extended delete would offer `develop`. Set one when you push it
 `branch.autoSetupMerge=simple` sets an upstream only when the names match.
 Deleting a remote branch always asks, even with `-f`.
 
+git refuses to delete a branch checked out in a worktree, so deleting one
+(`ctrl-d` or extended delete) first offers to delete its worktree, with the
+usual checks for modified and untracked files; that answer also confirms the
+branch. If you are in that worktree, you land in the main worktree, or the
+repository directory of a bare repository. Declining keeps the branch and the
+worktree. fgb never switches a worktree to another branch: a branch checked
+out in the main worktree of a regular repository is not deleted, with a
+message saying to switch it first. Extended delete of a remote branch settles
+all this before deleting anything, so the remote branch is never deleted when
+its local branch cannot be.
+
 `enter`, `ctrl-y` and `ctrl-t` come from the default fzf options and change
 with `FGB_FZF_OPTS`.
 

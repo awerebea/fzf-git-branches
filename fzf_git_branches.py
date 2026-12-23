@@ -2110,8 +2110,17 @@ class Fgb:
     def delete_remote_branch(self, name: str) -> int:
         remote, _, branch = name.partition("/")
         local_tracking = ""
+        freed = False
         if self.extend_del:
             local_tracking = self.tracking_branch(f"refs/remotes/{name}")
+        if local_tracking:
+            # Before deleting anything: the local branch may be checked out
+            state = self.free_branch(local_tracking.removeprefix("refs/heads/"))
+            if state == "blocked":
+                return 1
+            if state == "kept":
+                local_tracking = ""
+            freed = state == "freed"
         prompt = (
             f"{paint('WARNING:', COLOR_RED_BOLD)} Delete branch: "
             f"'{paint(branch, COLOR_BLUE_BOLD)}' from remote: "
@@ -2124,7 +2133,12 @@ class Fgb:
         if code != 0 or not local_tracking:
             return code
         local = token_for("local", local_tracking.removeprefix("refs/heads/"))
-        return self.without_extend(lambda: self.delete_branch(local))
+
+        def delete() -> int:
+            return self.without_extend(lambda: self.delete_branch(local))
+
+        # Deleting its worktree was the confirmation
+        return self.with_force(delete) if freed else delete()
 
     def delete_local_branch(self, name: str) -> int:
         remote_tracking = ""
@@ -2132,17 +2146,63 @@ class Fgb:
             remote_tracking = git_out(
                 "for-each-ref", "--format=%(upstream)", f"refs/heads/{name}"
             )
+        state = self.free_branch(name)
+        if state == "blocked":
+            return 1
+        if state == "kept":
+            return 0
         prompt = (
             f"{paint('Delete', COLOR_RED_BOLD)} local branch: "
             f"`{paint(name, COLOR_BLUE_BOLD)}'?"
         )
-        if not (self.settings.force or confirm(prompt)):
+        # Deleting its worktree was the confirmation
+        asked = state == "freed" or self.settings.force
+        if not (asked or confirm(prompt)):
             return 0
         code, deleted = self.git_delete_branch(name)
         if deleted and remote_tracking.startswith("refs/remotes/"):
             remote = token_for("remote", remote_tracking.removeprefix("refs/remotes/"))
             return self.without_extend(lambda: self.delete_branch(remote))
         return code
+
+    def free_branch(self, name: str) -> str:
+        """Make the local branch deletable, before anything is deleted: git
+        refuses a branch checked out in a worktree. A linked worktree is
+        deleted on confirmation, with the checks of deleting a worktree; the
+        main worktree of a non-bare repository is never switched to another
+        branch. Return "free" (not checked out), "freed" (its worktree was
+        deleted), "kept" (declined) or "blocked" (it cannot be deleted)."""
+        if not self.root:
+            # Branch commands do not list worktrees; if git cannot either
+            # (a submodule), its own error explains a refused deletion
+            try:
+                self.load_worktrees()
+            except AppError as exc:
+                LOG.info(f"Not checking the worktrees of '{name}': {exc}")
+                return "free"
+        path = self.wt_paths.get(f"refs/heads/{name}", "")
+        if not path:
+            return "free"
+        if not self.is_bare and path == self.root:
+            LOG.error(
+                f"'{name}' is checked out in the main worktree at {path}; switch "
+                f"it to another branch first (git -C {shlex.quote(path)} switch "
+                "<branch>), then delete it"
+            )
+            return "blocked"
+        prompt = (
+            f"\n{paint('WARNING:', COLOR_RED_BOLD)} The branch "
+            f"'{paint(name, COLOR_BLUE_BOLD)}' is checked out in the worktree: "
+            f"{paint(path, COLOR_YELLOW_BOLD)}.\n\n"
+            "Delete the worktree, then the branch?"
+        )
+        if not (self.settings.force or confirm(prompt)):
+            notice(f"Kept the branch '{name}' and its worktree: {path}")
+            return "kept"
+        code = self.leave_and_remove_worktree(path, "branch", name)
+        if code is None:
+            return "freed"
+        return "blocked" if code else "kept"
 
     def git_delete_branch(self, name: str) -> tuple[int, bool]:
         """`git branch -d`, offering -D for an unmerged branch; return the exit
@@ -2272,22 +2332,9 @@ class Fgb:
         )
         if not (self.settings.force or confirm(prompt)):
             return 0
-        done = (
-            f"{paint('Deleted', COLOR_GREEN_BOLD)} worktree: "
-            f"{paint(path, COLOR_YELLOW_BOLD)} for {what} "
-            f"'{paint(name, COLOR_BLUE_BOLD)}'"
-        )
-        # git runs from the repository root, so the worktree being deleted may
-        # be the current directory; the shell moves out only on success
-        cwd = os.getcwd()
-        inside = cwd == path or cwd.startswith(f"{path}/")
-        code = self.remove_worktree(path)
+        code = self.leave_and_remove_worktree(path, what, name)
         if code is not None:
             return code
-        notice(done)
-        if inside:
-            os.chdir(self.root)
-            self.change_dir(self.root)
         if kind == "detached":
             return 0
         prompt = (
@@ -2297,6 +2344,28 @@ class Fgb:
         if confirm(prompt):
             return self.with_force(lambda: self.delete_branch(token_for("local", name)))
         return 0
+
+    def leave_and_remove_worktree(self, path: str, what: str, name: str) -> int | None:
+        """Remove the worktree of `what` `name` (a branch or a detached HEAD)
+        and move the shell out of it if it is there; None when it is gone,
+        otherwise the exit code."""
+        # git runs from the repository root, so the worktree being deleted may
+        # be the current directory; the shell moves out only on success
+        cwd = os.getcwd()
+        inside = cwd == path or cwd.startswith(f"{path}/")
+        code = self.remove_worktree(path)
+        if code is not None:
+            return code
+        self.wt_paths = {ref: p for ref, p in self.wt_paths.items() if p != path}
+        notice(
+            f"{paint('Deleted', COLOR_GREEN_BOLD)} worktree: "
+            f"{paint(path, COLOR_YELLOW_BOLD)} for {what} "
+            f"'{paint(name, COLOR_BLUE_BOLD)}'"
+        )
+        if inside:
+            os.chdir(self.root)
+            self.change_dir(self.root)
+        return None
 
     def remove_worktree(self, path: str) -> int | None:
         """`git worktree remove`, offering --force for a dirty worktree; None

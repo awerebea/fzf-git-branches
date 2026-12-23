@@ -408,6 +408,163 @@ def test_fork_has_no_upstream(
     assert git("branch", "--list", "linked", cwd=tmp_path / "remote.git")
 
 
+def test_delete_branch_of_a_worktree(
+    plain: Path,
+    tmp_path: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # git refuses a branch checked out in a worktree: deleting the worktree
+    # is offered first, and confirms deleting the branch too
+    wt = tmp_path / "with space" / "wt"
+    monkeypatch.chdir(plain)
+    stub.pick("[spaced]", key="ctrl-d")
+    answer(monkeypatch, "n")
+    code, out, err = run(capfd, "branch", "manage")
+    assert code == 0
+    assert f"'spaced' is checked out in the worktree: {real(wt)}." in out
+    assert "Delete the worktree, then the branch?" in out
+    assert f"Kept the branch 'spaced' and its worktree: {real(wt)}" in err
+    assert wt.exists()
+    assert branch_exists(plain, "spaced")
+
+    stub.pick("[spaced]", key="ctrl-d")
+    answer(monkeypatch, "y")
+    code, out, err = run(capfd, "branch", "manage")
+    assert code == 0
+    assert "Delete local branch" not in out
+    assert f"Deleted worktree: {real(wt)} for branch 'spaced'" in err
+    assert not wt.exists()
+    assert not branch_exists(plain, "spaced")
+
+
+def test_delete_branch_of_the_current_worktree(
+    plain: Path,
+    tmp_path: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    wt = tmp_path / "with space" / "wt"
+    monkeypatch.chdir(wt)
+    cwd_file = tmp_path / "cwd"
+    stub.pick("[spaced]", key="ctrl-d")
+    answer(monkeypatch, "y")
+    code = run(capfd, "--cwd-file", str(cwd_file), "branch", "manage")[0]
+    assert code == 0
+    assert not wt.exists()
+    assert not branch_exists(plain, "spaced")
+    assert cwd_file.read_text() == real(plain)
+
+
+def test_delete_branch_of_the_current_worktree_bare(
+    bare: Path,
+    tmp_path: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # A bare repository has no main worktree: the shell lands in it
+    wt = bare / "wt" / "main"
+    git("branch", "keep", "main", cwd=bare)
+    monkeypatch.chdir(wt)
+    cwd_file = tmp_path / "cwd"
+    stub.pick("[main]", key="ctrl-d")
+    answer(monkeypatch, "y")
+    code = run(capfd, "--cwd-file", str(cwd_file), "branch", "manage")[0]
+    assert code == 0
+    assert not wt.exists()
+    assert not branch_exists(bare, "main")
+    assert cwd_file.read_text() == real(bare)
+
+
+def test_delete_branch_of_the_main_worktree(
+    plain: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # The main worktree is never switched to another branch
+    monkeypatch.chdir(plain)
+    stub.pick("[main]", key="ctrl-d")
+    answer(monkeypatch, "yyy")
+    code, out, err = run(capfd, "branch", "manage", "-f")
+    assert code == 1
+    assert "(y|N)" not in out
+    assert (
+        f"'main' is checked out in the main worktree at {real(plain)}; switch "
+        f"it to another branch first (git -C {real(plain)} switch <branch>), "
+        "then delete it"
+    ) in err
+    assert branch_exists(plain, "main")
+
+
+def test_extended_delete_remote_frees_the_local_branch_first(
+    clone: Path,
+    tmp_path: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # linked is checked out in wt-linked: its worktree is asked about before
+    # the remote branch is deleted
+    wt = tmp_path / "wt-linked"
+    remote = tmp_path / "remote.git"
+    monkeypatch.chdir(clone)
+    stub.pick("(origin/linked)", key="ctrl-alt-d")
+    # The worktree, the remote branch, then linked is not merged into main
+    answer(monkeypatch, "yyy")
+    code, out, _ = run(capfd, "branch", "manage", "-r")
+    assert code == 0
+    assert out.index("Delete the worktree, then the branch?") < out.index(
+        "from remote: origin?"
+    )
+    assert "Delete local branch" not in out
+    assert "The branch 'linked' is not yet merged" in out
+    assert not wt.exists()
+    assert not branch_exists(clone, "linked")
+    assert not git("branch", "--list", "linked", cwd=remote)
+
+
+def test_extended_delete_remote_keeps_a_worktree(
+    clone: Path,
+    tmp_path: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Declining the worktree keeps the local branch; the remote one is
+    # still offered
+    monkeypatch.chdir(clone)
+    stub.pick("(origin/linked)", key="ctrl-alt-d")
+    answer(monkeypatch, "ny")
+    code, out, _ = run(capfd, "branch", "manage", "-r")
+    assert code == 0
+    assert "Delete local branch" not in out
+    assert (tmp_path / "wt-linked").exists()
+    assert branch_exists(clone, "linked")
+    assert not git("branch", "--list", "linked", cwd=tmp_path / "remote.git")
+
+
+def test_extended_delete_remote_of_the_main_worktree(
+    clone: Path,
+    tmp_path: Path,
+    stub: Stub,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # Nothing is deleted when the local branch cannot be
+    monkeypatch.chdir(clone)
+    stub.pick("(origin/main)", key="ctrl-alt-d")
+    answer(monkeypatch, "yy")
+    code, out, err = run(capfd, "branch", "manage", "-r")
+    assert code == 1
+    assert "from remote" not in out
+    assert "is checked out in the main worktree" in err
+    assert git("branch", "--list", "main", cwd=tmp_path / "remote.git")
+
+
 def test_remote_delete_declined(
     clone: Path,
     tmp_path: Path,
